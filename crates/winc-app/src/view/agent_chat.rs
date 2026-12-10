@@ -179,6 +179,11 @@ pub(in crate::view) fn draw_agent_chat(app: &mut App, frame: &mut Frame<'_>) {
         bottom = row.y - 4.0;
     }
 
+    // 本次会话的改动。
+    if !app.agent.chat.changes.is_empty() {
+        bottom = draw_changes(app, frame, (area, bottom), &mut hits) - 6.0;
+    }
+
     // 审批卡片。
     if let Some(approval) = app.agent.chat.approvals.front().cloned() {
         bottom = draw_approval(app, frame, &approval.what, (area, bottom), &mut hits) - 6.0;
@@ -620,4 +625,118 @@ fn ellipsize(frame: &mut Frame<'_>, font: Font, text: &str, room: f32) -> String
     }
     out.push('…');
     out
+}
+
+/// 改动列表最多列出几个文件。
+const CHANGE_ROWS: usize = 6;
+/// 改动列表一行的高度。
+const CHANGE_H: f32 = 22.0;
+
+/// 本次会话的改动：标题行（几个文件、全部保留、全部丢弃），点开后每个文件一行（差异、保留、
+/// 丢弃）。返回上边。
+fn draw_changes(
+    app: &App,
+    frame: &mut Frame<'_>,
+    (area, bottom): (Rect, f32),
+    hits: &mut Vec<(Rect, ChatHit)>,
+) -> f32 {
+    let p = &*app.palette;
+    let chat = &app.agent.chat;
+    let shown = if chat.changes_open {
+        chat.changes.len().min(CHANGE_ROWS)
+    } else {
+        0
+    };
+    let more = chat.changes_open && chat.changes.len() > CHANGE_ROWS;
+    let rows = shown + usize::from(more);
+    let h = 26.0 + rows as f32 * CHANGE_H + if rows > 0 { 4.0 } else { 0.0 };
+    let card = Rect::new(area.x + PAD, bottom - h, area.w - 2.0 * PAD, h);
+    frame.rounded(card.inset(-1.0, -1.0), 7.0, p.border);
+    frame.rounded(card, 6.0, p.popup_bg);
+    let size = app.fonts.ui_small;
+    let small = Font::ui(size);
+    let (mx, my) = app.mouse_position();
+
+    // 标题行。
+    let head = Rect::new(card.x, card.y, card.w, 26.0);
+    let base = (head.y + head.h / 2.0 + size * 0.36).round();
+    let arrow = if chat.changes_open { "▾" } else { "▸" };
+    frame.text(small, (head.x + 10.0, base), arrow, p.text_dim, card);
+    let (added, deleted) =
+        (chat.changes.iter()).fold((0, 0), |(a, d), c| (a + c.added, d + c.deleted));
+    let title = t!("agent-chat-changes", count = chat.changes.len());
+    let end = frame.text(small, (head.x + 24.0, base), &title, p.text, card);
+    let counts = format!("+{added} −{deleted}");
+    frame.text(small, (end + 8.0, base), &counts, p.text_muted, card);
+    let mut right = head.right() - 6.0;
+    let discard = if chat.confirm_discard {
+        t!("agent-chat-discard-confirm")
+    } else {
+        t!("agent-chat-discard-all")
+    };
+    for (label, hit, ink) in [
+        (discard, ChatHit::DiscardAll, p.error),
+        (t!("agent-chat-keep-all"), ChatHit::KeepAll, p.accent),
+    ] {
+        let w = frame.measure(small, label) + 12.0;
+        let button = Rect::new(right - w, head.y + 3.0, w, head.h - 6.0);
+        if button.contains(mx, my) || (hit == ChatHit::DiscardAll && chat.confirm_discard) {
+            frame.rounded(button, 4.0, p.hover);
+        }
+        frame.text(small, (button.x + 6.0, base), label, ink, card);
+        hits.push((button, hit));
+        right = button.x - 2.0;
+    }
+    hits.push((head, ChatHit::Changes));
+
+    // 各个文件。
+    let mut y = head.bottom();
+    for (index, change) in chat.changes.iter().enumerate().take(shown) {
+        let row = Rect::new(card.x + 4.0, y, card.w - 8.0, CHANGE_H);
+        let base = (row.y + row.h / 2.0 + size * 0.36).round();
+        if row.contains(mx, my) {
+            frame.rounded(row, 4.0, p.hover);
+        }
+        let mut right = row.right() - 4.0;
+        let mut buttons = vec![(t!("agent-chat-keep"), ChatHit::Keep(index), p.text_muted)];
+        if change.original.is_some() {
+            buttons.insert(
+                0,
+                (t!("agent-chat-discard"), ChatHit::Discard(index), p.error),
+            );
+            buttons.push((t!("agent-chat-diff"), ChatHit::ChangeDiff(index), p.accent));
+        }
+        for (label, hit, ink) in buttons {
+            let w = frame.measure(small, label) + 10.0;
+            let button = Rect::new(right - w, row.y + 2.0, w, row.h - 4.0);
+            if button.contains(mx, my) {
+                frame.rounded(button, 4.0, p.selected_unfocused);
+            }
+            frame.text(small, (button.x + 5.0, base), label, ink, card);
+            hits.push((button, hit));
+            right = button.x - 2.0;
+        }
+        let counts = format!("+{} −{}", change.added, change.deleted);
+        let w = frame.measure(small, &counts);
+        frame.text(small, (right - w - 4.0, base), &counts, p.text_muted, card);
+        let name = app.agent_display_path(&change.path);
+        let room = (right - w - 12.0 - (row.x + 20.0)).max(0.0);
+        let name = ellipsize(frame, small, &name, room);
+        let ink = if change.created { p.git_added } else { p.text };
+        frame.text(small, (row.x + 20.0, base), &name, ink, card);
+        if change.original.is_some() {
+            hits.push((row, ChatHit::ChangeDiff(index)));
+        }
+        y += CHANGE_H;
+    }
+    if more {
+        let row = Rect::new(card.x + 4.0, y, card.w - 8.0, CHANGE_H);
+        let base = (row.y + row.h / 2.0 + size * 0.36).round();
+        let text = t!(
+            "agent-chat-more-changes",
+            count = chat.changes.len() - shown
+        );
+        frame.text(small, (row.x + 20.0, base), &text, p.text_dim, card);
+    }
+    card.y
 }

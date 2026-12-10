@@ -42,6 +42,11 @@ pub(crate) struct SessionChange {
     pub path: PathBuf,
     /// 第一次改之前的内容：新建的文件为空；不知道时为 `None`。
     pub original: Option<String>,
+    /// 本次会话里加了几行、删了几行（各次改动的差异相加）。
+    pub added: usize,
+    pub deleted: usize,
+    /// 这个文件是本次会话新建的。
+    pub created: bool,
 }
 
 impl ChatState {
@@ -54,16 +59,30 @@ impl ChatState {
         }
     }
 
-    /// 记下改过的文件；已经记过的保留第一次的原文。
-    fn record_change(&mut self, path: &Path, original: Option<String>) {
+    /// 记下改过的文件；已经记过的保留第一次的原文，行数累加。
+    fn record_change(
+        &mut self,
+        path: &Path,
+        original: Option<String>,
+        (added, deleted): (usize, usize),
+    ) {
         match self.changes.iter_mut().find(|c| c.path == path) {
-            Some(change) if change.original.is_none() => change.original = original,
-            Some(_) => {}
+            Some(change) => {
+                if change.original.is_none() {
+                    change.original = original;
+                }
+                change.added += added;
+                change.deleted += deleted;
+            }
             None => self.changes.push(SessionChange {
                 path: path.to_path_buf(),
+                created: original.as_deref() == Some(""),
                 original,
+                added,
+                deleted,
             }),
         }
+        self.confirm_discard = false;
     }
 }
 
@@ -151,13 +170,15 @@ impl App {
                     .ok()
                     .and_then(|now| unpatch(&now, &change.diff)),
             };
-            self.agent.chat.record_change(&path, original);
+            let (added, deleted) = counts(&change.diff);
+            self.agent
+                .chat
+                .record_change(&path, original, (added, deleted));
             let verb = match change.kind.as_str() {
                 "add" => t!("agent-chat-tool-add"),
                 "delete" => t!("agent-chat-tool-delete"),
                 _ => t!("agent-chat-tool-update"),
             };
-            let (added, deleted) = counts(&change.diff);
             let name = self.agent_display_path(&path);
             self.agent.chat.push_tool(Tool {
                 title: format!("{verb} {name}"),
@@ -184,7 +205,7 @@ impl App {
     }
 
     /// 写在界面上的路径：工作目录里的写相对路径。
-    pub(super) fn agent_display_path(&self, path: &Path) -> String {
+    pub(crate) fn agent_display_path(&self, path: &Path) -> String {
         let shown = self
             .editor
             .root()
@@ -259,6 +280,89 @@ impl App {
     }
 }
 
+impl App {
+    /// 保留第 `index` 个改动：从列表里拿掉，文件不动。
+    pub(super) fn keep_agent_change(&mut self, index: usize) {
+        let chat = &mut self.agent.chat;
+        if index < chat.changes.len() {
+            chat.changes.remove(index);
+        }
+        chat.confirm_discard = false;
+        self.request_redraw();
+    }
+
+    /// 全部保留。
+    pub(super) fn keep_agent_changes(&mut self) {
+        let chat = &mut self.agent.chat;
+        chat.changes.clear();
+        chat.confirm_discard = false;
+        self.request_redraw();
+    }
+
+    /// 丢弃第 `index` 个改动：文件恢复成本次会话改之前的内容，新建的文件删掉。不知道原文的
+    /// 不动。返回是否丢弃了。
+    pub(super) fn discard_agent_change(&mut self, index: usize) -> bool {
+        let Some(change) = self.agent.chat.changes.get(index).cloned() else {
+            return false;
+        };
+        let Some(original) = &change.original else {
+            let name = winc_editor::display_name(&change.path).into_owned();
+            self.flash(t!("agent-chat-no-original", name = name.as_str()));
+            return false;
+        };
+        let result = if change.created {
+            match std::fs::remove_file(&change.path) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+                _ => Ok(()),
+            }
+        } else {
+            std::fs::write(&change.path, original)
+        };
+        // 打开着的文档由文件监视重新读取；有未保存的修改时照常提示冲突。
+        match result {
+            Ok(()) => {
+                self.agent.chat.changes.remove(index);
+                self.request_redraw();
+                true
+            }
+            Err(e) => {
+                let name = self.agent_display_path(&change.path);
+                let error = e.to_string();
+                self.flash(t!(
+                    "agent-chat-discard-failed",
+                    name = name.as_str(),
+                    error = error
+                ));
+                false
+            }
+        }
+    }
+
+    /// 「全部丢弃」：第一次点只是要求确认，再点一次才丢弃。
+    pub(super) fn discard_agent_changes(&mut self) {
+        if !self.agent.chat.confirm_discard {
+            self.agent.chat.confirm_discard = true;
+            self.request_redraw();
+            return;
+        }
+        self.agent.chat.confirm_discard = false;
+        let mut index = 0;
+        while index < self.agent.chat.changes.len() {
+            if !self.discard_agent_change(index) {
+                index += 1;
+            }
+        }
+        self.request_redraw();
+    }
+
+    /// 在差异视图里看第 `index` 个改动。
+    pub(super) fn open_agent_change_at(&mut self, index: usize) {
+        if let Some(path) = self.agent.chat.changes.get(index).map(|c| c.path.clone()) {
+            self.open_agent_change(&path);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -272,10 +376,13 @@ mod tests {
     fn the_first_original_is_kept() {
         let mut chat = ChatState::default();
         let path = Path::new("F:/w/a.rs");
-        chat.record_change(path, None);
-        chat.record_change(path, Some("v1".into()));
-        chat.record_change(path, Some("v2".into()));
+        chat.record_change(path, None, (1, 0));
+        chat.record_change(path, Some("v1".into()), (2, 1));
+        chat.record_change(path, Some("v2".into()), (0, 3));
         assert_eq!(chat.changes.len(), 1);
-        assert_eq!(chat.changes[0].original.as_deref(), Some("v1"));
+        let change = &chat.changes[0];
+        assert_eq!(change.original.as_deref(), Some("v1"));
+        assert_eq!((change.added, change.deleted), (3, 4));
+        assert!(!change.created);
     }
 }

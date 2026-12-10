@@ -74,6 +74,18 @@ pub(crate) enum ChatHit {
     Toggle(usize),
     /// 在差异视图里看第几段改的文件。
     Diff(usize),
+    /// 点开或收起改动列表。
+    Changes,
+    /// 全部保留。
+    KeepAll,
+    /// 全部丢弃（第一次点要求确认）。
+    DiscardAll,
+    /// 在差异视图里看第几个改动。
+    ChangeDiff(usize),
+    /// 保留第几个改动。
+    Keep(usize),
+    /// 丢弃第几个改动。
+    Discard(usize),
     /// 允许最前面的审批。
     Allow,
     /// 拒绝最前面的审批。
@@ -113,6 +125,10 @@ pub(crate) struct ChatState {
     pub area: Rect,
     /// 本次会话改过的文件。
     pub changes: Vec<tools::SessionChange>,
+    /// 改动列表点开了。
+    pub changes_open: bool,
+    /// 点了一次「全部丢弃」，等再点一次确认。
+    pub confirm_discard: bool,
     /// 上一帧图标栏里 Agent 按钮的位置；没画时为 `None`。
     pub button: Option<Rect>,
     /// 折好的行的缓存，归绘制代码管。
@@ -139,6 +155,8 @@ impl Default for ChatState {
             area: Rect::new(0.0, 0.0, 0.0, 0.0),
             button: None,
             changes: Vec::new(),
+            changes_open: false,
+            confirm_discard: false,
             layout: Default::default(),
             next_revision: 0,
         }
@@ -320,6 +338,18 @@ impl App {
             ChatHit::Stop => self.stop_agent(),
             ChatHit::Toggle(index) => self.toggle_agent_tool(index),
             ChatHit::Diff(index) => self.open_agent_tool_diff(index),
+            ChatHit::Changes => {
+                let chat = &mut self.agent.chat;
+                chat.changes_open = !chat.changes_open;
+                chat.confirm_discard = false;
+            }
+            ChatHit::KeepAll => self.keep_agent_changes(),
+            ChatHit::DiscardAll => self.discard_agent_changes(),
+            ChatHit::ChangeDiff(index) => self.open_agent_change_at(index),
+            ChatHit::Keep(index) => self.keep_agent_change(index),
+            ChatHit::Discard(index) => {
+                self.discard_agent_change(index);
+            }
             ChatHit::Allow => self.answer_agent_approval(true),
             ChatHit::Deny => self.answer_agent_approval(false),
         }
@@ -612,9 +642,13 @@ impl App {
             return false;
         }
         if let Some(hit) = self.agent_chat_hit(x, y) {
+            if hit != ChatHit::DiscardAll {
+                self.agent.chat.confirm_discard = false;
+            }
             self.press_agent_chat(hit);
             return true;
         }
+        self.agent.chat.confirm_discard = false;
         self.set_focus(Focus::AgentInput);
         if self.field_at(x, y) == Some(Focus::AgentInput) {
             self.click_field(x, y);
