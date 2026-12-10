@@ -56,12 +56,53 @@ impl Backend {
         }
     }
 
+    /// 能选的权限模式，从最谨慎到最放开。不选时用 Agent 自己的设置。
+    ///
+    /// - Claude：`default`（要用工具时审批）、`plan`（只规划不动手）、`acceptEdits`（改文件不用
+    ///   审批）、`bypassPermissions`（全部不用审批）；
+    /// - Codex：`read-only`（只读沙箱）、`auto`（可以写工作区，越界时审批）、`full-access`（不设
+    ///   沙箱，不审批）。
+    pub fn modes(self) -> &'static [&'static str] {
+        match self {
+            Backend::Claude => &["default", "plan", "acceptEdits", "bypassPermissions"],
+            Backend::Codex => &["read-only", "auto", "full-access"],
+        }
+    }
+
     fn protocol(self) -> Box<dyn Protocol> {
         match self {
             Backend::Claude => Box::<crate::claude::Session>::default(),
             Backend::Codex => Box::<crate::codex::Session>::default(),
         }
     }
+}
+
+/// 会话的设置；`None` 的项用 Agent 自己的设置。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Settings {
+    /// 权限模式，见 [`Backend::modes`]。
+    pub mode: Option<String>,
+    /// 模型，[`ModelInfo::id`]。
+    pub model: Option<String>,
+    /// 思考强度，[`ModelInfo::efforts`] 中的一个。
+    pub effort: Option<String>,
+}
+
+/// Agent 能用的一个模型。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelInfo {
+    /// 选它时发给 Agent 的名字。
+    pub id: String,
+    /// 显示的名字。
+    pub name: String,
+    /// 一句说明。
+    pub description: String,
+    /// 支持的思考强度，从低到高；不支持选时为空。
+    pub efforts: Vec<String>,
+    /// 默认的思考强度。
+    pub default_effort: Option<String>,
+    /// 是 Agent 默认用的模型。
+    pub is_default: bool,
 }
 
 /// 一次提问的一段输入。
@@ -130,6 +171,12 @@ pub enum Event {
         /// 模型名。
         model: String,
     },
+    /// 能选的模型。
+    Models(Vec<ModelInfo>),
+    /// Agent 现在的权限模式。
+    Mode(String),
+    /// Agent 现在的思考强度。
+    Effort(String),
     /// 开始回答。
     TurnStarted,
     /// 回答的一段文字。
@@ -189,6 +236,8 @@ pub(crate) trait Protocol: Send {
     fn interrupt(&mut self) -> Vec<String>;
     /// 答复审批 `id`。
     fn approve(&mut self, id: &Json, accept: bool) -> Vec<String>;
+    /// 改设置：Claude 马上生效，Codex 从下一轮起生效。
+    fn configure(&mut self, settings: &Settings) -> Vec<String>;
     /// 是否正在回答。
     fn busy(&self) -> bool;
     /// 处理 Agent 送来的一行。
@@ -256,6 +305,7 @@ impl Chat {
     pub fn start(
         backend: Backend,
         cwd: &Path,
+        settings: &Settings,
         wake: impl Fn() + Send + Sync + 'static,
     ) -> io::Result<Self> {
         let mut command = program_command(backend.program(), backend.args());
@@ -279,7 +329,8 @@ impl Chat {
             protocol: Mutex::new(backend.protocol()),
             stdin: Mutex::new(Some(stdin)),
         });
-        let opening = shared.protocol().opening(cwd);
+        let mut opening = shared.protocol().opening(cwd);
+        opening.extend(shared.protocol().configure(settings));
         shared.send(opening);
 
         let last_error = Arc::new(Mutex::new(None::<String>));
@@ -328,6 +379,12 @@ impl Chat {
     /// 答复审批 `id`：允许或拒绝。
     pub fn approve(&self, id: &Json, accept: bool) {
         let send = self.shared.protocol().approve(id, accept);
+        self.shared.send(send);
+    }
+
+    /// 改设置，见 [`Settings`]。
+    pub fn configure(&self, settings: &Settings) {
+        let send = self.shared.protocol().configure(settings);
         self.shared.send(send);
     }
 

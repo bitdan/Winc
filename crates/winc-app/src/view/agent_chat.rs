@@ -4,12 +4,12 @@
 //! 宽度折行，折好的行按段缓存（段改了或宽度变了才重折）。
 
 use cpui_render::{Color, Font, Frame, Rect};
-use winc_agent::chat::{ApprovalKind, Backend};
+use winc_agent::chat::ApprovalKind;
 use winc_i18n::t;
 
 use super::fields::{AREA_LINE, draw_area_field, wrap_area_field};
 use super::{field_box, ui_text_small};
-use crate::app::agent::chat::{ChatHit, Entry, EntryKind, approval_text};
+use crate::app::agent::chat::{ChatHit, Entry, EntryKind, MenuKind, approval_text, mode_label};
 use crate::app::{App, Focus};
 
 /// 顶上一行的高度。
@@ -146,7 +146,7 @@ pub(in crate::view) fn draw_agent_chat(app: &mut App, frame: &mut Frame<'_>) {
     let mut field = std::mem::take(&mut app.agent.chat.input);
     let wrap_info = wrap_area_field(app, frame, text_w, &mut field, focused);
     let rows = (wrap_info.lines() as f32).clamp(2.0, INPUT_ROWS);
-    let box_h = rows * AREA_LINE + 14.0;
+    let box_h = rows * AREA_LINE + 14.0 + TOOLBAR;
     let input = Rect::new(area.x + PAD, area.bottom() - PAD - box_h, box_w, box_h);
     field_box(app, frame, input, p.editor_bg, focused, false);
     let text_area = Rect::new(input.x + 8.0, input.y + 7.0, text_w, rows * AREA_LINE);
@@ -169,6 +169,8 @@ pub(in crate::view) fn draw_agent_chat(app: &mut App, frame: &mut Frame<'_>) {
     if focused {
         app.ime.cursor = caret;
     }
+    let toolbar = Rect::new(input.x, input.bottom() - TOOLBAR, input.w, TOOLBAR);
+    draw_toolbar(app, frame, toolbar, &mut hits);
     let mut bottom = input.y - 6.0;
 
     // 附件标签。
@@ -195,60 +197,195 @@ pub(in crate::view) fn draw_agent_chat(app: &mut App, frame: &mut Frame<'_>) {
     // `@文件` 补全盖在输入框上方，点击先算它。
     let mut popup = Vec::new();
     draw_mention(app, frame, (area, input.y - 4.0), &mut popup);
+    draw_menu(app, frame, area, &mut popup);
     popup.append(&mut hits);
     app.agent.chat.hits = popup;
 }
 
-/// 顶上一行：各 Agent 的切换、模型名，右边是停止、导出和新对话。
+/// 顶栏：对话的标题（第一个问题），右边是「新对话」和「更多」。
 fn draw_bar(app: &App, frame: &mut Frame<'_>, bar: Rect, hits: &mut Vec<(Rect, ChatHit)>) {
     let p = &*app.palette;
     let chat = &app.agent.chat;
-    let size = app.fonts.ui_small;
     let y = bar.y + (bar.h - BUTTON_H) / 2.0;
-    let mut x = bar.x + PAD - 4.0;
-    for backend in Backend::ALL {
-        let w = frame.measure(Font::ui(size), backend.name()) + 16.0;
-        let rect = Rect::new(x, y, w, BUTTON_H);
-        let selected = backend == chat.backend;
-        if selected {
-            frame.rounded(rect, 5.0, p.accent);
+    let mut right = bar.right() - PAD + 4.0;
+    for hit in [ChatHit::Menu(MenuKind::More), ChatHit::New] {
+        let rect = Rect::new(right - BUTTON_H, y, BUTTON_H, BUTTON_H);
+        let open = matches!(hit, ChatHit::Menu(kind) if chat.menu.as_ref().is_some_and(|m| m.kind == kind));
+        if open {
+            frame.rounded(rect, 5.0, p.hover);
         } else {
             hover_fill(app, frame, rect);
         }
-        let ink = if selected {
-            p.text_on_accent
-        } else {
-            p.text_muted
-        };
-        ui_text_small(frame, app, rect.x + 8.0, rect, backend.name(), ink, bar);
-        hits.push((rect, ChatHit::Backend(backend)));
-        x += w + 2.0;
-    }
-
-    // 右边的按钮从右往左排。
-    let mut right = bar.right() - PAD + 4.0;
-    let mut buttons = vec![(t!("agent-chat-new"), ChatHit::New, p.text_muted)];
-    if !chat.entries.is_empty() {
-        buttons.push((t!("agent-chat-export"), ChatHit::Export, p.text_muted));
-    }
-    if chat.busy() {
-        buttons.push((t!("agent-chat-stop"), ChatHit::Stop, p.error));
-    }
-    for (label, hit, ink) in buttons {
-        let w = frame.measure(Font::ui(size), label) + 14.0;
-        let rect = Rect::new(right - w, y, w, BUTTON_H);
-        if rect.x < x + 8.0 {
-            break;
+        let center = (rect.x + rect.w / 2.0, rect.y + rect.h / 2.0);
+        match hit {
+            ChatHit::New => crate::icons::plus(frame, center, 12.0, p.text_muted, bar),
+            _ => crate::icons::more(frame, center, p.text_muted, bar),
         }
-        hover_fill(app, frame, rect);
-        ui_text_small(frame, app, rect.x + 7.0, rect, label, ink, bar);
         hits.push((rect, hit));
         right = rect.x - 2.0;
     }
+    let title = (chat.entries.iter())
+        .find(|e| e.kind == EntryKind::User)
+        .and_then(|e| e.text.lines().next())
+        .map_or_else(|| t!("agent-chat-title-new").to_owned(), str::to_owned);
+    let font = Font::ui(app.fonts.ui_small).bold();
+    let room = (right - bar.x - PAD - 4.0).max(0.0);
+    let title = ellipsize(frame, font, &title, room);
+    let base = (bar.y + bar.h / 2.0 + app.fonts.ui_small * 0.36).round();
+    frame.text(font, (bar.x + PAD, base), &title, p.text, bar);
+}
 
-    if let Some(model) = &chat.model {
-        let clip = Rect::new(x, bar.y, (right - x - 4.0).max(0.0), bar.h);
-        ui_text_small(frame, app, x + 6.0, bar, model, p.text_dim, clip);
+/// 输入框底部工具条的高度。
+const TOOLBAR: f32 = 28.0;
+
+/// 输入框底部的工具条：Agent、权限模式、模型（含思考强度）三个下拉，右边是发送（回答中是停止）。
+fn draw_toolbar(app: &App, frame: &mut Frame<'_>, bar: Rect, hits: &mut Vec<(Rect, ChatHit)>) {
+    let p = &*app.palette;
+    let chat = &app.agent.chat;
+    let size = app.fonts.ui_small;
+    let small = Font::ui(size);
+    let h = TOOLBAR - 6.0;
+    let y = bar.y + 2.0;
+    let base = (y + h / 2.0 + size * 0.36).round();
+
+    // 右边：发送或停止。
+    let send = Rect::new(bar.right() - 6.0 - h, y, h, h);
+    let busy = chat.busy();
+    let ready = busy || !chat.input.text().trim().is_empty();
+    let fill = match (busy, ready) {
+        (true, _) => p.error,
+        (false, true) => p.accent,
+        (false, false) => p.hover,
+    };
+    frame.rounded(send, h / 2.0, fill);
+    let center = (send.x + h / 2.0, send.y + h / 2.0);
+    if busy {
+        frame.rounded(
+            Rect::new(center.0 - 4.0, center.1 - 4.0, 8.0, 8.0),
+            1.5,
+            p.text_on_accent,
+        );
+    } else {
+        let ink = if ready { p.text_on_accent } else { p.text_dim };
+        crate::icons::chevron(frame, center, 10.0, crate::icons::Direction::Up, ink, bar);
+    }
+    hits.push((send, ChatHit::Send));
+
+    // 左边：三个下拉，放不下的截短。
+    let mode = mode_label(chat.mode().as_deref());
+    let mut buttons = vec![
+        (MenuKind::Agent, chat.backend.name().to_owned()),
+        (MenuKind::Mode, mode),
+        (MenuKind::Model, chat.model_label()),
+    ];
+    if let Some(effort) = chat.effort_button() {
+        buttons.push((MenuKind::Effort, effort));
+    }
+    let mut x = bar.x + 6.0;
+    for (kind, label) in buttons {
+        let room = (send.x - 6.0 - x - 22.0).max(0.0);
+        if room < 24.0 {
+            break;
+        }
+        let label = ellipsize(frame, small, &label, room.min(180.0));
+        let w = frame.measure(small, &label) + 22.0;
+        let rect = Rect::new(x, y, w, h);
+        let open = chat.menu.as_ref().is_some_and(|m| m.kind == kind);
+        if open {
+            frame.rounded(rect, 5.0, p.hover);
+        } else {
+            hover_fill(app, frame, rect);
+        }
+        let ink = if kind == MenuKind::Mode && chat.mode().as_deref().is_some_and(is_open_mode) {
+            p.warning
+        } else {
+            p.text_muted
+        };
+        frame.text(small, (x + 6.0, base), &label, ink, bar);
+        let arrow = (rect.right() - 9.0, y + h / 2.0);
+        let direction = if open {
+            crate::icons::Direction::Up
+        } else {
+            crate::icons::Direction::Down
+        };
+        crate::icons::chevron(frame, arrow, 7.0, direction, p.text_dim, bar);
+        hits.push((rect, ChatHit::Menu(kind)));
+        x = rect.right() + 2.0;
+    }
+}
+
+/// 不用审批就能动手的权限模式：工具条上用醒目的颜色。
+fn is_open_mode(mode: &str) -> bool {
+    matches!(mode, "bypassPermissions" | "full-access")
+}
+
+/// 开着的下拉菜单：在按钮上方弹出，每项名字、说明，选中的打勾。
+fn draw_menu(app: &App, frame: &mut Frame<'_>, area: Rect, hits: &mut Vec<(Rect, ChatHit)>) {
+    let Some(menu) = &app.agent.chat.menu else {
+        return;
+    };
+    let p = &*app.palette;
+    let size = app.fonts.ui_small;
+    let small = Font::ui(size);
+    let with_detail = menu.items.iter().any(|i| !i.detail.is_empty());
+    let row_h = if with_detail { 38.0 } else { 26.0 };
+    let rows = menu.items.len().max(1);
+    let room = (menu.anchor.y - 4.0 - area.y - 4.0).max(row_h);
+    let shown = rows.min((room / row_h).floor().max(1.0) as usize);
+    let h = shown as f32 * row_h + 8.0;
+    let w = (area.w - 2.0 * PAD).min(300.0).max(menu.anchor.w);
+    let x = menu.anchor.x.min(area.right() - PAD - w).max(area.x + PAD);
+    let card = Rect::new(x, menu.anchor.y - 4.0 - h, w, h);
+    frame.rounded(card.inset(-1.0, -1.0), 7.0, p.border);
+    frame.rounded(card, 6.0, p.popup_bg);
+    // 菜单底下的东西点不到。
+    hits.push((card, ChatHit::Menu(menu.kind)));
+    if menu.items.is_empty() {
+        let base = (card.y + 4.0 + row_h / 2.0 + size * 0.36).round();
+        frame.text(small, (card.x + 12.0, base), &menu.empty, p.text_dim, card);
+        return;
+    }
+    let (mx, my) = app.mouse_position();
+    let mut picks = Vec::new();
+    for (index, item) in menu.items.iter().enumerate().take(shown) {
+        let row = Rect::new(
+            card.x + 4.0,
+            card.y + 4.0 + index as f32 * row_h,
+            card.w - 8.0,
+            row_h,
+        );
+        if row.contains(mx, my) {
+            frame.rounded(row, 4.0, p.hover);
+        }
+        let text_w = row.w - 34.0;
+        let (name_base, detail_base) = if item.detail.is_empty() {
+            ((row.y + row.h / 2.0 + size * 0.36).round(), 0.0)
+        } else {
+            ((row.y + 15.0).round(), (row.y + 31.0).round())
+        };
+        let name = ellipsize(frame, small, &item.label, text_w);
+        let font = if item.checked { small.bold() } else { small };
+        frame.text(font, (row.x + 10.0, name_base), &name, p.text, card);
+        if !item.detail.is_empty() {
+            let detail = ellipsize(frame, small, &item.detail, text_w);
+            frame.text(
+                small,
+                (row.x + 10.0, detail_base),
+                &detail,
+                p.text_dim,
+                card,
+            );
+        }
+        if item.checked {
+            let center = (row.right() - 14.0, row.y + row.h / 2.0);
+            crate::icons::check(frame, center, 12.0, p.accent, card);
+        }
+        picks.push((row, ChatHit::Pick(index)));
+    }
+    // 各项先于整张卡片。
+    let at = hits.len() - 1;
+    for pick in picks.into_iter().rev() {
+        hits.insert(at, pick);
     }
 }
 

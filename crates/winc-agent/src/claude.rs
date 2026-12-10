@@ -10,14 +10,19 @@
 //!   `control_request`（`subtype` 为 `can_use_tool`），本端答 `control_response`（`allow` 带原样的
 //!   参数，或 `deny`）。
 //!
-//! 模型、权限模式、允许规则都用 Claude Code 自己的设置（`~/.claude/settings.json` 等）。
+//! 设置：启动时发 `initialize` 控制请求，答复里有能选的模型（各自支持的思考强度）和现在的权限
+//! 模式；`set_model`、`set_permission_mode` 随时可改；思考强度经 `apply_flag_settings` 的
+//! `effortLevel` 改（Claude 对它不做校验，改了是否生效看不出来）。没选的项用 Claude Code 自己的
+//! 设置（`~/.claude/settings.json` 等），允许规则也是。
 
 use std::collections::HashMap;
 use std::path::Path;
 
 use winc_config::Json;
 
-use crate::chat::{Approval, ApprovalKind, Event, FileChange, Handled, Input, Protocol};
+use crate::chat::{
+    Approval, ApprovalKind, Event, FileChange, Handled, Input, ModelInfo, Protocol, Settings,
+};
 
 /// `claude` 的参数。
 pub(crate) const ARGS: &[&str] = &[
@@ -31,6 +36,9 @@ pub(crate) const ARGS: &[&str] = &[
     "--permission-prompt-tool",
     "stdio",
 ];
+
+/// `initialize` 控制请求的编号。
+const INIT_ID: &str = "winc-init";
 
 /// 差异里每边最多写这么多行。
 const DIFF_LINES: usize = 40;
@@ -51,10 +59,98 @@ pub(crate) struct Session {
     in_text: bool,
 }
 
+impl Session {
+    /// 控制请求一行；`id` 为空时取新编号。
+    fn control_request(&mut self, id: &str, request: Json) -> String {
+        let id = if id.is_empty() {
+            self.next_id += 1;
+            format!("winc-{}", self.next_id)
+        } else {
+            id.to_owned()
+        };
+        Json::object([
+            ("type", Json::String("control_request".into())),
+            ("request_id", Json::String(id)),
+            ("request", request),
+        ])
+        .compact()
+    }
+}
+
+/// 本端控制请求的答复：`initialize` 带回模型和权限模式，失败的报错。
+fn answered(response: Option<&Json>, out: &mut Handled) {
+    let Some(response) = response else {
+        return;
+    };
+    if field(response, "subtype") == "error" {
+        out.events
+            .push(Event::Error(field(response, "error").to_owned()));
+        return;
+    }
+    if field(response, "request_id") != INIT_ID {
+        return;
+    }
+    let body = response.get("response").unwrap_or(&Json::Null);
+    let models = body.get("models").and_then(Json::as_array).unwrap_or(&[]);
+    let models: Vec<ModelInfo> = models
+        .iter()
+        .map(|m| {
+            let efforts = (m.get("supportedEffortLevels").and_then(Json::as_array))
+                .unwrap_or(&[])
+                .iter()
+                .filter_map(|e| e.as_str().map(str::to_owned))
+                .collect();
+            ModelInfo {
+                id: field(m, "value").to_owned(),
+                name: field(m, "displayName").to_owned(),
+                description: field(m, "description").to_owned(),
+                efforts,
+                default_effort: None,
+                is_default: field(m, "value") == "default",
+            }
+        })
+        .collect();
+    if !models.is_empty() {
+        out.events.push(Event::Models(models));
+    }
+    let mode = field(body, "current_permission_mode");
+    if !mode.is_empty() {
+        out.events.push(Event::Mode(mode.to_owned()));
+    }
+}
+
 impl Protocol for Session {
     fn opening(&mut self, _cwd: &Path) -> Vec<String> {
-        // `claude -p` 读到第一条消息才开始；会话建立的 `system/init` 随第一次提问到来。
-        Vec::new()
+        // 会话建立的 `system/init` 随第一次提问到来；控制请求不用等它。
+        let request = Json::object([("subtype", Json::String("initialize".into()))]);
+        vec![self.control_request(INIT_ID, request)]
+    }
+
+    fn configure(&mut self, settings: &Settings) -> Vec<String> {
+        let mut out = Vec::new();
+        if let Some(mode) = &settings.mode {
+            let request = Json::object([
+                ("subtype", Json::String("set_permission_mode".into())),
+                ("mode", Json::String(mode.clone())),
+            ]);
+            out.push(self.control_request("", request));
+        }
+        if let Some(model) = &settings.model {
+            let request = Json::object([
+                ("subtype", Json::String("set_model".into())),
+                ("model", Json::String(model.clone())),
+            ]);
+            out.push(self.control_request("", request));
+        }
+        if let Some(effort) = &settings.effort {
+            let flags = Json::object([("effortLevel", Json::String(effort.clone()))]);
+            let request = Json::object([
+                ("subtype", Json::String("apply_flag_settings".into())),
+                ("settings", flags),
+            ]);
+            out.push(self.control_request("", request));
+        }
+        out
     }
 
     fn ask(&mut self, input: Vec<Input>) -> Vec<String> {
@@ -86,14 +182,8 @@ impl Protocol for Session {
         if !self.busy {
             return Vec::new();
         }
-        self.next_id += 1;
         let request = Json::object([("subtype", Json::String("interrupt".into()))]);
-        let line = Json::object([
-            ("type", Json::String("control_request".into())),
-            ("request_id", Json::String(format!("winc-{}", self.next_id))),
-            ("request", request),
-        ]);
-        vec![line.compact()]
+        vec![self.control_request("", request)]
     }
 
     fn approve(&mut self, id: &Json, accept: bool) -> Vec<String> {
@@ -159,6 +249,7 @@ impl Protocol for Session {
                 }
             }
             "control_request" => self.control(&message, &mut out),
+            "control_response" => answered(message.get("response"), &mut out),
             "result" => {
                 self.busy = false;
                 self.in_text = false;

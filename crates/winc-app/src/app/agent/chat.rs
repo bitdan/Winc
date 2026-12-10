@@ -12,16 +12,18 @@
 
 mod attach;
 mod mention;
+mod options;
 mod tools;
 
 pub(crate) use attach::Attachment;
 pub(crate) use mention::MENTION_ROWS;
+pub(crate) use options::{MenuKind, mode_label};
 pub(crate) use tools::Tool;
 
 use std::collections::VecDeque;
 
 use cpui_render::Rect;
-use winc_agent::chat::{Approval, ApprovalKind, Backend, Chat, Event, Input};
+use winc_agent::chat::{Approval, ApprovalKind, Backend, Chat, Event, Input, ModelInfo, Settings};
 use winc_i18n::t;
 
 use crate::app::lifecycle::notice::NoticeKind;
@@ -65,14 +67,14 @@ pub(crate) enum EntryKind {
 /// 聊天面板上能点的地方。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ChatHit {
-    /// 切换到这个 Agent。
-    Backend(Backend),
+    /// 打开或关掉下拉菜单。
+    Menu(MenuKind),
+    /// 选开着的菜单里第几项。
+    Pick(usize),
+    /// 发送；回答中是停止。
+    Send,
     /// 新对话。
     New,
-    /// 在编辑器里打开整段对话。
-    Export,
-    /// 停止回答。
-    Stop,
     /// 点开或收起第几段的工具块。
     Toggle(usize),
     /// 在差异视图里看第几段改的文件。
@@ -132,6 +134,16 @@ pub(crate) struct ChatState {
     pub transcript: Rect,
     /// 上一帧整个面板的区域。
     pub area: Rect,
+    /// 各 Agent 的设置。
+    pub settings: std::collections::HashMap<Backend, Settings>,
+    /// 现在这个 Agent 能选的模型。
+    pub models: Vec<ModelInfo>,
+    /// Agent 说的现在的权限模式。
+    pub agent_mode: Option<String>,
+    /// Agent 说的现在的思考强度。
+    pub agent_effort: Option<String>,
+    /// 开着的下拉菜单。
+    pub menu: Option<options::ChatMenu>,
     /// 加上的附件。
     pub attachments: Vec<attach::Attachment>,
     /// 点了 `×` 的跟着编辑器的附件：编辑器里的选区还是它时不再带上。
@@ -176,6 +188,11 @@ impl Default for ChatState {
             mention_closed: None,
             attachments: Vec::new(),
             live_dismissed: None,
+            settings: std::collections::HashMap::new(),
+            models: Vec::new(),
+            agent_mode: None,
+            agent_effort: None,
+            menu: None,
             changes_open: false,
             confirm_discard: false,
             layout: Default::default(),
@@ -300,6 +317,9 @@ impl App {
             return;
         }
         chat.backend = backend;
+        chat.models.clear();
+        chat.agent_mode = None;
+        chat.agent_effort = None;
         if chat.chat.is_some() || !chat.entries.is_empty() {
             chat.stop();
             chat.push(
@@ -353,10 +373,15 @@ impl App {
     /// 点了面板上的 `hit`。
     pub(in crate::app) fn press_agent_chat(&mut self, hit: ChatHit) {
         match hit {
-            ChatHit::Backend(backend) => self.switch_agent(backend),
+            ChatHit::Menu(kind) => {
+                if let Some(anchor) = self.agent_hit_rect(hit) {
+                    self.toggle_agent_menu(kind, anchor);
+                }
+            }
+            ChatHit::Pick(index) => self.pick_agent_menu(index),
+            ChatHit::Send if self.agent.chat.busy() => self.stop_agent(),
+            ChatHit::Send => self.send_agent_input(),
             ChatHit::New => self.new_agent_chat(),
-            ChatHit::Export => self.export_agent_chat(),
-            ChatHit::Stop => self.stop_agent(),
             ChatHit::Toggle(index) => self.toggle_agent_tool(index),
             ChatHit::Diff(index) => self.open_agent_tool_diff(index),
             ChatHit::Changes => {
@@ -389,6 +414,9 @@ impl App {
     ) {
         use winit::keyboard::{Key, NamedKey};
         let shift = self.pointer.modifiers.shift_key();
+        if event.logical_key == Key::Named(NamedKey::Escape) && self.close_agent_menu() {
+            return;
+        }
         if !shift && !cmd && self.agent_mention_key(&event.logical_key) {
             return;
         }
@@ -467,7 +495,8 @@ impl App {
             .or_else(|| std::env::current_dir().ok())
             .unwrap_or_default();
         let backend = self.agent.chat.backend;
-        match Chat::start(backend, &cwd, wake) {
+        let settings = self.agent.chat.settings();
+        match Chat::start(backend, &cwd, &settings, wake) {
             Ok(chat) => {
                 self.agent.chat.chat = Some(chat);
                 true
@@ -503,6 +532,12 @@ impl App {
         let chat = &mut self.agent.chat;
         match event {
             Event::Ready { model } => chat.model = Some(model).filter(|m| !m.is_empty()),
+            Event::Models(models) => {
+                chat.models = models;
+                self.refresh_agent_menu();
+            }
+            Event::Mode(mode) => chat.agent_mode = Some(mode),
+            Event::Effort(effort) => chat.agent_effort = Some(effort),
             Event::TurnStarted | Event::Command(_) => {}
             Event::Text(text) => chat.append_answer(&text),
             // 下一段回答另起：中间可能隔着工具。
@@ -629,9 +664,15 @@ impl App {
             return true;
         }
         if !self.agent_chat_shown() || !self.agent.chat.area.contains(x, y) {
+            self.close_agent_menu();
             return false;
         }
-        if let Some(hit) = self.agent_chat_hit(x, y) {
+        let hit = self.agent_chat_hit(x, y);
+        // 菜单开着时，点菜单以外的地方只是关掉它（点别的弹出按钮则换成那个菜单）。
+        if !matches!(hit, Some(ChatHit::Pick(_) | ChatHit::Menu(_))) && self.close_agent_menu() {
+            return true;
+        }
+        if let Some(hit) = hit {
             if hit != ChatHit::DiscardAll {
                 self.agent.chat.confirm_discard = false;
             }

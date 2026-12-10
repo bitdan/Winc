@@ -7,7 +7,9 @@ fn session() -> Session {
 #[test]
 fn a_question_is_one_user_line() {
     let mut s = session();
-    assert!(s.opening(Path::new("F:/w")).is_empty());
+    let opening = s.opening(Path::new("F:/w"));
+    assert_eq!(opening.len(), 1);
+    assert!(opening[0].contains(r#""subtype":"initialize""#));
     let sent = s.ask(vec![
         Input::Text("看看这个".into()),
         Input::Image("F:/a.png".into()),
@@ -177,4 +179,40 @@ fn edits_carry_the_original_file_and_the_real_patch() {
     };
     assert_eq!(changes[0].kind, "add");
     assert_eq!(changes[0].original.as_deref(), Some(""));
+}
+
+#[test]
+fn settings_and_the_model_list_use_control_requests() {
+    let mut s = session();
+    let settings = crate::chat::Settings {
+        mode: Some("plan".into()),
+        model: Some("sonnet".into()),
+        effort: Some("high".into()),
+    };
+    let sent = s.configure(&settings);
+    assert_eq!(sent.len(), 3);
+    assert!(
+        sent[0].contains(r#""subtype":"set_permission_mode""#)
+            && sent[0].contains(r#""mode":"plan""#)
+    );
+    assert!(
+        sent[1].contains(r#""subtype":"set_model""#) && sent[1].contains(r#""model":"sonnet""#)
+    );
+    assert!(sent[2].contains(r#""effortLevel":"high""#));
+    assert!(s.configure(&crate::chat::Settings::default()).is_empty());
+
+    let init = s.handle(
+        r#"{"type":"control_response","response":{"subtype":"success","request_id":"winc-init","response":{"models":[{"value":"default","displayName":"Default","description":"Opus","supportedEffortLevels":["low","high"]},{"value":"haiku","displayName":"Haiku","description":"Fast"}],"current_permission_mode":"default"}}}"#,
+    );
+    let Some(Event::Models(models)) = init.events.first() else {
+        panic!("{init:?}");
+    };
+    assert_eq!(models.len(), 2);
+    assert_eq!(models[0].efforts, ["low", "high"]);
+    assert!(models[0].is_default && !models[1].is_default);
+    assert_eq!(init.events[1], Event::Mode("default".into()));
+    let failed = s.handle(
+        r#"{"type":"control_response","response":{"subtype":"error","request_id":"winc-3","error":"bad model"}}"#,
+    );
+    assert_eq!(failed.events, vec![Event::Error("bad model".into())]);
 }

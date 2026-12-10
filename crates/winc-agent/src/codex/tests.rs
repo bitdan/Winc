@@ -15,12 +15,13 @@ fn ready(session: &mut Session) -> Handled {
 fn opening_initializes_then_starts_a_thread() {
     let mut session = Session::default();
     let sent = session.opening(Path::new("F:/w"));
-    assert_eq!(sent.len(), 3);
+    assert_eq!(sent.len(), 4);
     assert!(sent[0].contains(r#""method":"initialize""#));
     assert!(sent[0].contains(r#""name":"winc""#));
     assert_eq!(sent[1], r#"{"method":"initialized"}"#);
     assert!(sent[2].contains(r#""method":"thread/start""#));
     assert!(sent[2].contains(r#""cwd":"F:/w""#));
+    assert!(sent[3].contains(r#""method":"model/list""#));
     assert!(!sent.iter().any(|line| line.contains("jsonrpc")));
 }
 
@@ -175,8 +176,13 @@ fn unknown_server_requests_are_refused_and_errors_reported() {
 #[ignore = "需要本机的 codex"]
 fn codex_starts_and_opens_a_thread() {
     let dir = std::env::temp_dir();
-    let codex =
-        crate::chat::Chat::start(crate::chat::Backend::Codex, &dir, || {}).expect("start codex");
+    let codex = crate::chat::Chat::start(
+        crate::chat::Backend::Codex,
+        &dir,
+        &Default::default(),
+        || {},
+    )
+    .expect("start codex");
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
     while std::time::Instant::now() < deadline {
         match codex.try_recv() {
@@ -190,4 +196,34 @@ fn codex_starts_and_opens_a_thread() {
         }
     }
     panic!("no thread within 30s");
+}
+
+#[test]
+fn models_are_listed_and_settings_go_with_each_turn() {
+    let mut session = opened();
+    ready(&mut session);
+    // 第 3 个请求是 model/list。
+    let listed = session.handle(
+        r#"{"id":3,"result":{"data":[{"model":"gpt-a","displayName":"GPT A","description":"d","hidden":false,"isDefault":true,"defaultReasoningEffort":"medium","supportedReasoningEfforts":[{"reasoningEffort":"low","description":""},{"reasoningEffort":"high","description":""}]},{"model":"secret","hidden":true}],"nextCursor":null}}"#,
+    );
+    let Some(Event::Models(models)) = listed.events.first() else {
+        panic!("{listed:?}");
+    };
+    assert_eq!(models.len(), 1);
+    assert_eq!(models[0].id, "gpt-a");
+    assert_eq!(models[0].efforts, ["low", "high"]);
+    assert_eq!(models[0].default_effort.as_deref(), Some("medium"));
+
+    let settings = crate::chat::Settings {
+        mode: Some("full-access".into()),
+        model: Some("gpt-a".into()),
+        effort: Some("high".into()),
+    };
+    assert!(Protocol::configure(&mut session, &settings).is_empty());
+    let sent = session.ask(vec![Input::Text("hi".into())]);
+    let turn = &sent[0];
+    assert!(turn.contains(r#""model":"gpt-a""#));
+    assert!(turn.contains(r#""effort":"high""#));
+    assert!(turn.contains(r#""approvalPolicy":"never""#));
+    assert!(turn.contains(r#""type":"dangerFullAccess""#));
 }

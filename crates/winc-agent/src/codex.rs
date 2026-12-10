@@ -12,7 +12,9 @@
 //! - 服务端请求（要本端答复）：`item/commandExecution/requestApproval`、
 //!   `item/fileChange/requestApproval`。其余服务端请求一律答复「不支持」，免得对方一直等。
 //!
-//! 会话用 Codex 自己的配置（`~/.codex/config.toml` 里的模型、沙箱、审批策略），不另行指定。
+//! 设置：启动时请求 `model/list` 列出模型（各自支持的思考强度）；选了模型、思考强度、权限模式时
+//! 每次 `turn/start` 都带上（`model`、`effort`、`approvalPolicy`、`sandboxPolicy`），没选的项用
+//! Codex 自己的配置（`~/.codex/config.toml`）。
 //!
 //! 进程的启动和读写在 [`crate::chat`]，这里只管消息的含义。
 
@@ -21,7 +23,9 @@ use std::path::Path;
 
 use winc_config::Json;
 
-use crate::chat::{Approval, ApprovalKind, Event, FileChange, Handled, Input, Protocol};
+use crate::chat::{
+    Approval, ApprovalKind, Event, FileChange, Handled, Input, ModelInfo, Protocol, Settings,
+};
 
 /// 本端发出、还在等答复的请求。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -29,6 +33,7 @@ enum Pending {
     Initialize,
     ThreadStart,
     TurnStart,
+    Models,
     Other,
 }
 
@@ -41,6 +46,8 @@ pub(crate) struct Session {
     turn: Option<String>,
     /// 会话建立前的提问，建立后依次发出。
     queued: Vec<Vec<Input>>,
+    /// 选了的设置，每轮带上。
+    settings: Settings,
     /// 开始了、还没结束的改文件的项：审批请求只带项的编号。
     changes: HashMap<String, Vec<FileChange>>,
 }
@@ -71,6 +78,11 @@ impl Session {
             self.request("initialize", init, Pending::Initialize),
             Json::object([("method", Json::String("initialized".into()))]).compact(),
             self.request("thread/start", cwd, Pending::ThreadStart),
+            self.request(
+                "model/list",
+                Json::object(Vec::<(&str, Json)>::new()),
+                Pending::Models,
+            ),
         ]
     }
 
@@ -81,11 +93,22 @@ impl Session {
             return Vec::new();
         };
         let items = input.iter().map(user_input).collect();
-        let params = Json::object([
+        let mut params = vec![
             ("threadId", Json::String(thread)),
             ("input", Json::Array(items)),
-        ]);
-        vec![self.request("turn/start", params, Pending::TurnStart)]
+        ];
+        let settings = &self.settings;
+        if let Some(model) = &settings.model {
+            params.push(("model", Json::String(model.clone())));
+        }
+        if let Some(effort) = &settings.effort {
+            params.push(("effort", Json::String(effort.clone())));
+        }
+        if let Some((approval, sandbox)) = settings.mode.as_deref().and_then(policy) {
+            params.push(("approvalPolicy", Json::String(approval.into())));
+            params.push(("sandboxPolicy", sandbox));
+        }
+        vec![self.request("turn/start", Json::object(params), Pending::TurnStart)]
     }
 
     /// 打断正在进行的一轮；没有时什么也不发。
@@ -134,6 +157,15 @@ impl Session {
         }
         let result = message.get("result").unwrap_or(&Json::Null);
         match kind {
+            Pending::Models => {
+                let models = result.get("data").and_then(Json::as_array).unwrap_or(&[]);
+                let models: Vec<ModelInfo> = models
+                    .iter()
+                    .filter(|m| m.get("hidden").and_then(Json::as_bool) != Some(true))
+                    .map(model_info)
+                    .collect();
+                out.events.push(Event::Models(models));
+            }
             Pending::ThreadStart => {
                 let thread = result.get("thread").and_then(|t| t.get("id"));
                 self.thread = thread.and_then(Json::as_str).map(str::to_owned);
@@ -141,6 +173,9 @@ impl Session {
                 out.events.push(Event::Ready {
                     model: model.to_owned(),
                 });
+                if let Some(effort) = result.get("reasoningEffort").and_then(Json::as_str) {
+                    out.events.push(Event::Effort(effort.to_owned()));
+                }
                 for input in std::mem::take(&mut self.queued) {
                     out.send.extend(self.ask(input));
                 }
@@ -308,6 +343,59 @@ fn file_changes(item: &Json) -> Vec<FileChange> {
         .collect()
 }
 
+/// 权限模式对应的审批策略和沙箱，见 [`crate::chat::Backend::modes`]。
+fn policy(mode: &str) -> Option<(&'static str, Json)> {
+    let sandbox = |kind: &str, extra: Vec<(&'static str, Json)>| {
+        let mut fields = vec![("type", Json::String(kind.into()))];
+        fields.extend(extra);
+        Json::object(fields)
+    };
+    match mode {
+        "read-only" => Some((
+            "on-request",
+            sandbox("readOnly", vec![("networkAccess", Json::Bool(false))]),
+        )),
+        "auto" => Some((
+            "on-request",
+            sandbox(
+                "workspaceWrite",
+                vec![
+                    ("writableRoots", Json::Array(Vec::new())),
+                    ("networkAccess", Json::Bool(false)),
+                    ("excludeTmpdirEnvVar", Json::Bool(false)),
+                    ("excludeSlashTmp", Json::Bool(false)),
+                ],
+            ),
+        )),
+        "full-access" => Some(("never", sandbox("dangerFullAccess", Vec::new()))),
+        _ => None,
+    }
+}
+
+/// `model/list` 的一项。
+fn model_info(m: &Json) -> ModelInfo {
+    let text = |key: &str| m.get(key).and_then(Json::as_str).unwrap_or("").to_owned();
+    let efforts = (m.get("supportedReasoningEfforts").and_then(Json::as_array))
+        .unwrap_or(&[])
+        .iter()
+        .filter_map(|e| {
+            e.get("reasoningEffort")
+                .and_then(Json::as_str)
+                .map(str::to_owned)
+        })
+        .collect();
+    ModelInfo {
+        id: text("model"),
+        name: Some(text("displayName"))
+            .filter(|n| !n.is_empty())
+            .unwrap_or_else(|| text("model")),
+        description: text("description"),
+        efforts,
+        default_effort: Some(text("defaultReasoningEffort")).filter(|e| !e.is_empty()),
+        is_default: m.get("isDefault").and_then(Json::as_bool) == Some(true),
+    }
+}
+
 impl Protocol for Session {
     fn opening(&mut self, cwd: &Path) -> Vec<String> {
         Session::opening(self, cwd)
@@ -323,6 +411,11 @@ impl Protocol for Session {
 
     fn approve(&mut self, id: &Json, accept: bool) -> Vec<String> {
         vec![decision(id, accept)]
+    }
+
+    fn configure(&mut self, settings: &Settings) -> Vec<String> {
+        self.settings = settings.clone();
+        Vec::new()
     }
 
     fn busy(&self) -> bool {
