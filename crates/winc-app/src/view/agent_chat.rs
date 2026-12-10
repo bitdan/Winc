@@ -16,8 +16,6 @@ use crate::app::{App, Focus};
 const BAR: f32 = 32.0;
 /// 左右留白。
 const PAD: f32 = 12.0;
-/// 正文的行高。
-const LINE: f32 = 20.0;
 /// 小字和代码的行高。
 const SMALL_LINE: f32 = 17.0;
 /// 段与段的间距。
@@ -27,28 +25,45 @@ const INPUT_ROWS: f32 = 8.0;
 /// 按钮的高度。
 const BUTTON_H: f32 = 22.0;
 
-/// 折好的一行。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Line {
-    text: String,
-    /// 代码：等宽字体，铺底色。
-    code: bool,
-}
+mod markdown;
 
-/// 各段折好的行：段的位置 → （段的版本、宽度、行）。
+use markdown::{Row, RowKind, Sizes, Style};
+
+/// 各段排好的行：段的位置 → （段的版本、宽度、行）。
 #[derive(Debug, Default)]
 pub(crate) struct LayoutCache {
-    entries: Vec<Option<(u64, u32, Vec<Line>)>>,
+    entries: Vec<Option<(u64, u32, Vec<Row>)>>,
 }
 
-/// 一段用的字体和行高。
-fn style(app: &App, entry: &Entry, code: bool) -> (Font, f32) {
-    if code || entry.kind == EntryKind::Code {
-        (Font::mono(app.fonts.ui_small), SMALL_LINE)
-    } else if entry.kind == EntryKind::Note {
-        (Font::ui(app.fonts.ui_small), SMALL_LINE)
-    } else {
-        (Font::ui(app.fonts.ui), LINE)
+/// 提问的气泡里文字离边的距离。
+const BUBBLE: f32 = 8.0;
+
+/// 一段排好的行：提问和回答按 Markdown，过程说明和出错是纯文字，差异按代码。
+fn layout_entry(app: &App, frame: &mut Frame<'_>, entry: &Entry, width: f32) -> Vec<Row> {
+    let sizes = Sizes {
+        text: app.fonts.ui,
+        small: app.fonts.ui_small,
+    };
+    let mut measure = |font: Font, text: &str| frame.measure(font, text);
+    match entry.kind {
+        EntryKind::User => markdown::layout(&entry.text, width - 2.0 * BUBBLE, sizes, &mut measure),
+        EntryKind::Agent => markdown::layout(&entry.text, width, sizes, &mut measure),
+        EntryKind::Note => {
+            markdown::plain(&entry.text, Style::Muted, width, sizes.small, &mut measure)
+        }
+        EntryKind::Error => {
+            markdown::plain(&entry.text, Style::Error, width, sizes.text, &mut measure)
+        }
+        EntryKind::Code => markdown::diff(&entry.text, width, sizes.small, &mut measure),
+    }
+}
+
+/// 一段的高度（不含段间距）。
+fn entry_height(entry: &Entry, rows: &[Row]) -> f32 {
+    let body: f32 = rows.iter().map(|r| r.h).sum();
+    match entry.kind {
+        EntryKind::User => body + 2.0 * (BUBBLE - 2.0),
+        _ => body,
     }
 }
 
@@ -82,47 +97,6 @@ fn wrap(frame: &mut Frame<'_>, font: Font, text: &str, width: f32, out: &mut Vec
             }
         }
         out.push(line);
-    }
-}
-
-/// 一段折好的行。Agent 的回答里 ```` ``` ```` 之间是代码；围栏那一行不显示。
-fn layout_entry(app: &App, frame: &mut Frame<'_>, entry: &Entry, width: f32) -> Vec<Line> {
-    let mut lines = Vec::new();
-    let mut code = false;
-    let mut chunk = Vec::new();
-    let fenced = matches!(entry.kind, EntryKind::Agent | EntryKind::User);
-    for raw in entry.text.split('\n') {
-        if fenced && raw.trim_start().starts_with("```") {
-            code = !code;
-            continue;
-        }
-        let (font, _) = style(app, entry, code);
-        let inner = if code || entry.kind == EntryKind::Code {
-            width - 12.0
-        } else {
-            width
-        };
-        chunk.clear();
-        wrap(frame, font, raw, inner.max(20.0), &mut chunk);
-        let is_code = code || entry.kind == EntryKind::Code;
-        lines.extend(chunk.drain(..).map(|text| Line {
-            text,
-            code: is_code,
-        }));
-    }
-    while lines.last().is_some_and(|l| l.text.is_empty() && !l.code) {
-        lines.pop();
-    }
-    lines
-}
-
-/// 一段的高度（不含段间距）。
-fn entry_height(app: &App, entry: &Entry, lines: &[Line]) -> f32 {
-    let body: f32 = lines.iter().map(|l| style(app, entry, l.code).1).sum();
-    match entry.kind {
-        EntryKind::User => body + 12.0,
-        EntryKind::Code => body + 8.0,
-        _ => body,
     }
 }
 
@@ -376,46 +350,40 @@ fn draw_transcript(app: &mut App, frame: &mut Frame<'_>, area: Rect) {
         return;
     }
 
-    // 折行（用缓存）。
+    // 排版（用缓存）。
     let mut cache = std::mem::take(&mut app.agent.chat.layout);
     let key = width.to_bits();
     let entries = std::mem::take(&mut app.agent.chat.entries);
     cache.entries.resize(entries.len(), None);
-    cache.entries.truncate(entries.len());
     for (i, entry) in entries.iter().enumerate() {
         let fresh =
             matches!(&cache.entries[i], Some((rev, w, _)) if *rev == entry.revision && *w == key);
         if !fresh {
-            let lines = layout_entry(app, frame, entry, width);
-            cache.entries[i] = Some((entry.revision, key, lines));
+            let rows = layout_entry(app, frame, entry, width);
+            cache.entries[i] = Some((entry.revision, key, rows));
         }
     }
-    // 各段的位置。空的段（分隔）不占地方；回答前写上 Agent 的名字。
+    // 各段的位置。空的段（分隔）不占地方；提问后的第一段回答前写上 Agent 的名字。
     let mut blocks = Vec::new();
     let mut y = GAP;
+    let mut after_user = false;
     for (i, entry) in entries.iter().enumerate() {
-        let lines = cache.entries[i]
+        let rows = cache.entries[i]
             .as_ref()
-            .map_or(&[][..], |(_, _, l)| l.as_slice());
-        if lines.is_empty() {
+            .map_or(&[][..], |(_, _, r)| r.as_slice());
+        if rows.is_empty() || entry.text.is_empty() {
             continue;
         }
         let label = match entry.kind {
             EntryKind::User => true,
-            EntryKind::Agent => {
-                i == 0
-                    || entries[..i]
-                        .iter()
-                        .rev()
-                        .find(|e| !e.text.is_empty())
-                        .is_some_and(|e| e.kind == EntryKind::User)
-            }
+            EntryKind::Agent => after_user,
             _ => false,
         };
+        after_user = entry.kind == EntryKind::User;
         if label {
             y += SMALL_LINE;
         }
-        let h = entry_height(app, entry, lines);
+        let h = entry_height(entry, rows);
         blocks.push((i, y, h, label));
         y += h + GAP;
     }
@@ -440,7 +408,7 @@ fn draw_transcript(app: &mut App, frame: &mut Frame<'_>, area: Rect) {
         let small = Font::ui(app.fonts.ui_small);
         for &(i, top, h, label) in &blocks {
             let entry = &entries[i];
-            let mut y = area.y + top - scroll;
+            let y = area.y + top - scroll;
             if y + h < area.y - SMALL_LINE || y > area.bottom() + SMALL_LINE {
                 continue;
             }
@@ -451,54 +419,18 @@ fn draw_transcript(app: &mut App, frame: &mut Frame<'_>, area: Rect) {
                 } else {
                     agent
                 };
-                frame.text(
-                    small,
-                    (x, baseline(y - SMALL_LINE, SMALL_LINE)),
-                    name,
-                    p.text_dim,
-                    area,
-                );
+                let at = (x, baseline(y - SMALL_LINE, SMALL_LINE));
+                frame.text(small, at, name, p.text_dim, area);
             }
-            let lines = cache.entries[i]
+            let rows = cache.entries[i]
                 .as_ref()
-                .map_or(&[][..], |(_, _, l)| l.as_slice());
-            let block = Rect::new(x - 6.0, y, width + 12.0, h);
-            match entry.kind {
-                EntryKind::User => {
-                    frame.rounded(block, 7.0, p.accent_fill);
-                    y += 6.0;
-                }
-                EntryKind::Code => {
-                    frame.rounded(block, 5.0, p.hover);
-                    y += 4.0;
-                }
-                _ => {}
-            }
-            for (n, line) in lines.iter().enumerate() {
-                let (font, lh) = style(app, entry, line.code);
-                if line.code && entry.kind != EntryKind::Code {
-                    // 回答里的代码：连续的代码行铺一块底色。
-                    let first = n == 0 || !lines[n - 1].code;
-                    let last = n + 1 == lines.len() || !lines[n + 1].code;
-                    let mut bg = Rect::new(x - 4.0, y, width + 8.0, lh);
-                    if first {
-                        bg.y -= 2.0;
-                        bg.h += 2.0;
-                    }
-                    if last {
-                        bg.h += 2.0;
-                    }
-                    frame.rect(bg, p.hover);
-                }
-                let ink = match entry.kind {
-                    EntryKind::Error => p.error,
-                    EntryKind::Note => p.text_muted,
-                    EntryKind::Code => diff_ink(&p, &line.text).unwrap_or(p.text),
-                    _ => p.text,
-                };
-                let indent = if line.code { 6.0 } else { 0.0 };
-                frame.text(font, (x + indent, baseline(y, lh)), &line.text, ink, area);
-                y += lh;
+                .map_or(&[][..], |(_, _, r)| r.as_slice());
+            if entry.kind == EntryKind::User {
+                frame.rounded(Rect::new(x - 4.0, y, width + 8.0, h), 8.0, p.accent_fill);
+                let inner = (x - 4.0 + BUBBLE, y + BUBBLE - 2.0);
+                draw_rows(app, frame, rows, inner, width - 2.0 * BUBBLE, area);
+            } else {
+                draw_rows(app, frame, rows, (x, y), width, area);
             }
         }
         if busy {
@@ -515,4 +447,72 @@ fn draw_transcript(app: &mut App, frame: &mut Frame<'_>, area: Rect) {
     });
     app.agent.chat.entries = entries;
     app.agent.chat.layout = cache;
+}
+
+/// 画排好的行，左上角在 (`x`, `y`)。
+fn draw_rows(
+    app: &App,
+    frame: &mut Frame<'_>,
+    rows: &[Row],
+    (x, mut y): (f32, f32),
+    width: f32,
+    clip: Rect,
+) {
+    let p = &*app.palette;
+    for row in rows {
+        if y > clip.bottom() {
+            break;
+        }
+        if y + row.h < clip.y {
+            y += row.h;
+            continue;
+        }
+        match row.kind {
+            RowKind::Space | RowKind::Text => {}
+            RowKind::Rule => {
+                let line = Rect::new(x, (y + row.h / 2.0).round(), width, 1.0);
+                frame.rect_clipped(line, 0.0, p.separator, clip);
+            }
+            RowKind::Quote => {
+                let bar = Rect::new(x + 2.0, y, 3.0, row.h);
+                frame.rect_clipped(bar, 0.0, p.border, clip);
+            }
+            RowKind::Code { first, last } => {
+                // 代码块的底色上下各多出一点留白。
+                let top = if first { 4.0 } else { 0.0 };
+                let bottom = if last { 4.0 } else { 0.0 };
+                let bg = Rect::new(x, y - top, width, row.h + top + bottom);
+                frame.rect_clipped(bg, 0.0, p.hover, clip);
+            }
+        }
+        // 文字的基线：行高中间往下半个字高。
+        let base = (y + row.h / 2.0 + row.size * 0.36).round();
+        if let Some(marker) = &row.marker {
+            let font = Font::ui(row.size);
+            let w = frame.measure(font, marker);
+            let at = x + row.indent - w - 6.0;
+            frame.text(font, (at, base), marker, p.text_muted, clip);
+        }
+        let mut cx = x + row.indent;
+        for span in &row.spans {
+            let font = markdown::font(span.style, row.size);
+            let color = match span.style {
+                Style::Plain | Style::Bold | Style::Italic | Style::Code => p.text,
+                Style::Link => p.accent,
+                Style::Token(kind) => p.token(kind),
+                Style::Added => p.git_added,
+                Style::Deleted => p.git_deleted,
+                Style::Muted => p.text_muted,
+                Style::Error => p.error,
+            };
+            if span.style == Style::Code {
+                let w = frame.measure(font, &span.text);
+                let h = (row.size * 1.3).round();
+                let bg = Rect::new(cx - 2.0, (y + (row.h - h) / 2.0).round(), w + 4.0, h);
+                frame.rounded(bg, 3.0, p.hover);
+            }
+            cx = frame.text(font, (cx, base), &span.text, color, clip);
+        }
+        y += row.h;
+    }
 }
