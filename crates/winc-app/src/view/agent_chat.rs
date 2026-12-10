@@ -197,7 +197,11 @@ pub(in crate::view) fn draw_agent_chat(app: &mut App, frame: &mut Frame<'_>) {
     );
     app.agent.chat.transcript = transcript;
     draw_transcript(app, frame, transcript, &mut hits);
-    app.agent.chat.hits = hits;
+    // `@文件` 补全盖在输入框上方，点击先算它。
+    let mut popup = Vec::new();
+    draw_mention(app, frame, (area, input.y - 4.0), &mut popup);
+    popup.append(&mut hits);
+    app.agent.chat.hits = popup;
 }
 
 /// 顶上一行：各 Agent 的切换、模型名，右边是停止、导出和新对话。
@@ -739,4 +743,70 @@ fn draw_changes(
         frame.text(small, (row.x + 20.0, base), &text, p.text_dim, card);
     }
     card.y
+}
+
+/// `@文件` 补全：输入框上方一张卡片，每个候选一行（文件名、所在目录）。
+fn draw_mention(
+    app: &App,
+    frame: &mut Frame<'_>,
+    (area, bottom): (Rect, f32),
+    hits: &mut Vec<(Rect, ChatHit)>,
+) {
+    let Some(mention) = &app.agent.chat.mention else {
+        return;
+    };
+    let p = &*app.palette;
+    let size = app.fonts.ui_small;
+    let small = Font::ui(size);
+    let row_h = 24.0;
+    let rows = mention
+        .results
+        .len()
+        .clamp(1, crate::app::agent::chat::MENTION_ROWS);
+    let h = rows as f32 * row_h + 8.0;
+    let card = Rect::new(
+        area.x + PAD,
+        (bottom - h).max(area.y),
+        area.w - 2.0 * PAD,
+        h,
+    );
+    frame.rounded(card.inset(-1.0, -1.0), 7.0, p.border);
+    frame.rounded(card, 6.0, p.popup_bg);
+    let (mx, my) = app.mouse_position();
+    if mention.results.is_empty() {
+        let base = (card.y + 4.0 + row_h / 2.0 + size * 0.36).round();
+        frame.text(
+            small,
+            (card.x + 10.0, base),
+            t!("agent-chat-no-files"),
+            p.text_dim,
+            card,
+        );
+        return;
+    }
+    for (index, (path, _)) in mention.results.iter().enumerate() {
+        let row = Rect::new(
+            card.x + 4.0,
+            card.y + 4.0 + index as f32 * row_h,
+            card.w - 8.0,
+            row_h,
+        );
+        if index == mention.selected {
+            frame.rounded(row, 4.0, p.selected_unfocused);
+        } else if row.contains(mx, my) {
+            frame.rounded(row, 4.0, p.hover);
+        }
+        let base = (row.y + row.h / 2.0 + size * 0.36).round();
+        let (dir, name) = match path.rsplit_once('/') {
+            Some((dir, name)) => (dir, name),
+            None => ("", path.as_str()),
+        };
+        let end = frame.text(small, (row.x + 8.0, base), name, p.text, card);
+        if !dir.is_empty() {
+            let room = (row.right() - end - 18.0).max(0.0);
+            let dir = ellipsize(frame, small, dir, room);
+            frame.text(small, (end + 10.0, base), &dir, p.text_dim, card);
+        }
+        hits.push((row, ChatHit::Mention(index)));
+    }
 }

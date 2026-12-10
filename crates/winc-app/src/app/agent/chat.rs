@@ -10,8 +10,10 @@
 //!
 //! 第一次提问时才启动 Agent 的进程，跟着设置 `agent.enabled`：关掉时停下。
 
+mod mention;
 mod tools;
 
+pub(crate) use mention::MENTION_ROWS;
 pub(crate) use tools::Tool;
 
 use std::collections::VecDeque;
@@ -86,6 +88,8 @@ pub(crate) enum ChatHit {
     Keep(usize),
     /// 丢弃第几个改动。
     Discard(usize),
+    /// 选第几个 `@文件` 候选。
+    Mention(usize),
     /// 允许最前面的审批。
     Allow,
     /// 拒绝最前面的审批。
@@ -123,6 +127,10 @@ pub(crate) struct ChatState {
     pub transcript: Rect,
     /// 上一帧整个面板的区域。
     pub area: Rect,
+    /// 正在补全的 `@文件`。
+    pub mention: Option<mention::Mention>,
+    /// 按 `Esc` 关掉了补全的 `@` 的位置：光标离开这个 `@` 之前不再弹出。
+    pub mention_closed: Option<usize>,
     /// 本次会话改过的文件。
     pub changes: Vec<tools::SessionChange>,
     /// 改动列表点开了。
@@ -155,6 +163,8 @@ impl Default for ChatState {
             area: Rect::new(0.0, 0.0, 0.0, 0.0),
             button: None,
             changes: Vec::new(),
+            mention: None,
+            mention_closed: None,
             changes_open: false,
             confirm_discard: false,
             layout: Default::default(),
@@ -350,6 +360,7 @@ impl App {
             ChatHit::Discard(index) => {
                 self.discard_agent_change(index);
             }
+            ChatHit::Mention(index) => self.accept_agent_mention(index),
             ChatHit::Allow => self.answer_agent_approval(true),
             ChatHit::Deny => self.answer_agent_approval(false),
         }
@@ -365,6 +376,9 @@ impl App {
     ) {
         use winit::keyboard::{Key, NamedKey};
         let shift = self.pointer.modifiers.shift_key();
+        if !shift && !cmd && self.agent_mention_key(&event.logical_key) {
+            return;
+        }
         match &event.logical_key {
             Key::Named(NamedKey::Enter) if shift => {
                 self.edit_field(|f| f.insert("\n"));
@@ -397,11 +411,13 @@ impl App {
             return;
         }
         let (context, image) = self.agent_chat_context();
+        let files = self.agent_mentioned_files(&text);
         if self.agent.chat.chat.is_none() && !self.start_agent_chat() {
             return;
         }
         let chat = &mut self.agent.chat;
         chat.input = TextField::default();
+        chat.mention = None;
         chat.follow = true;
         let mut shown = text.clone();
         if let Some((label, _)) = &context {
@@ -413,6 +429,14 @@ impl App {
         chat.push(EntryKind::User, shown);
 
         let mut message = text;
+        if !files.is_empty() {
+            let list: Vec<String> = files.iter().map(|f| format!("- {f}")).collect();
+            message.push_str(&format!(
+                "\n\n{}\n{}",
+                t!("agent-chat-mentioned"),
+                list.join("\n")
+            ));
+        }
         if let Some((label, code)) = context {
             message.push_str(&format!("\n\n{label}\n```\n{code}\n```"));
         }
@@ -596,6 +620,7 @@ impl App {
         if self.agent.chat.chat.is_some() && !self.agent_wanted() {
             self.agent.chat.stop();
         }
+        self.update_agent_mention();
     }
 
     /// 滚轮在聊天面板上时滚动对话，返回是否处理了。
