@@ -73,12 +73,14 @@ fn a_turn_streams_text_commands_and_files() {
             Event::CommandDone {
                 command: "cargo test".into(),
                 exit: Some(0),
-                status: "completed".into()
+                status: "completed".into(),
+                output: String::new()
             },
             Event::Files(vec![FileChange {
                 path: "a.rs".into(),
                 kind: "update".into(),
-                diff: "@@".into()
+                diff: "@@".into(),
+                original: None
             }]),
         ]
     );
@@ -118,7 +120,8 @@ fn approvals_carry_the_request_and_the_pending_changes() {
             changes: vec![FileChange {
                 path: "b.rs".into(),
                 kind: "add".into(),
-                diff: "+x".into()
+                diff: "+x".into(),
+                original: Some(String::new())
             }]
         }
     );

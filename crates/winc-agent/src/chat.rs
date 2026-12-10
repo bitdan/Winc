@@ -82,6 +82,9 @@ pub struct FileChange {
     pub kind: String,
     /// 统一格式的差异。
     pub diff: String,
+    /// 改之前的内容：新建的文件为空；Agent 没说时为 `None`（可以用 [`unpatch`] 从现在的内容
+    /// 倒推）。
+    pub original: Option<String>,
 }
 
 /// 等待本端答复的审批。
@@ -145,6 +148,8 @@ pub enum Event {
         exit: Option<i64>,
         /// 状态。
         status: String,
+        /// 输出（可能截短）。
+        output: String,
     },
     /// 改了文件。
     Files(Vec<FileChange>),
@@ -154,6 +159,8 @@ pub enum Event {
         text: String,
         /// 是否成功。
         ok: bool,
+        /// 工具的输出（可能截短）。
+        output: String,
     },
     /// 需要本端审批，用 [`Chat::approve`] 答复。
     Approval(Approval),
@@ -383,5 +390,93 @@ fn program_command(program: &str, args: &[&str]) -> Command {
         let mut command = Command::new(program);
         command.args(args);
         command
+    }
+}
+
+/// 工具输出最多留这么多字符。
+pub(crate) const OUTPUT_LIMIT: usize = 20_000;
+
+/// 截到 [`OUTPUT_LIMIT`] 个字符。
+pub(crate) fn clip_output(text: &str) -> String {
+    match text.char_indices().nth(OUTPUT_LIMIT) {
+        Some((cut, _)) => format!("{}\n…", &text[..cut]),
+        None => text.to_owned(),
+    }
+}
+
+/// 从改过以后的内容 `current` 和统一格式的差异 `diff` 倒推出改之前的内容；差异对不上时为
+/// `None`。没有 `@@` 段头的差异也对不上。
+pub fn unpatch(current: &str, diff: &str) -> Option<String> {
+    let mut lines: Vec<&str> = current.split('\n').collect();
+    // 各段：改后从第几行起（从 0 起）、改后的行、改前的行。
+    let mut hunks: Vec<(usize, Vec<&str>, Vec<&str>)> = Vec::new();
+    for line in diff.lines() {
+        if let Some(head) = line.strip_prefix("@@ ") {
+            let new = head.split_whitespace().find(|p| p.starts_with('+'))?;
+            let start: usize = new[1..].split(',').next()?.parse().ok()?;
+            hunks.push((start.saturating_sub(1), Vec::new(), Vec::new()));
+            continue;
+        }
+        if line.starts_with("+++") || line.starts_with("---") || line.starts_with('\\') {
+            continue;
+        }
+        let Some((_, new, old)) = hunks.last_mut() else {
+            continue;
+        };
+        match line.as_bytes().first() {
+            Some(b'+') => new.push(&line[1..]),
+            Some(b'-') => old.push(&line[1..]),
+            Some(b' ') => {
+                new.push(&line[1..]);
+                old.push(&line[1..]);
+            }
+            None => {
+                new.push("");
+                old.push("");
+            }
+            _ => return None,
+        }
+    }
+    if hunks.is_empty() {
+        return None;
+    }
+    // 从后往前换回去，前面的行号不受影响。
+    for (start, new, old) in hunks.into_iter().rev() {
+        let end = start + new.len();
+        let same = lines.get(start..end).is_some_and(|got| {
+            got.iter()
+                .zip(&new)
+                .all(|(a, b)| a.trim_end_matches('\r') == b.trim_end_matches('\r'))
+        });
+        if !same {
+            return None;
+        }
+        lines.splice(start..end, old);
+    }
+    Some(lines.join("\n"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::unpatch;
+
+    #[test]
+    fn unpatch_reverses_hunks() {
+        let now = "a\nB\nc\nd\nE\nf";
+        let diff =
+            "--- a/x\n+++ b/x\n@@ -1,3 +1,3 @@\n a\n-b\n+B\n c\n@@ -4,3 +4,3 @@\n d\n-e\n+E\n f";
+        assert_eq!(unpatch(now, diff).as_deref(), Some("a\nb\nc\nd\ne\nf"));
+        // 加了行、删了行。
+        assert_eq!(
+            unpatch("x\nnew\ny", "@@ -1,2 +1,3 @@\n x\n+new\n y").as_deref(),
+            Some("x\ny")
+        );
+        assert_eq!(
+            unpatch("x\ny", "@@ -1,3 +1,2 @@\n x\n-gone\n y").as_deref(),
+            Some("x\ngone\ny")
+        );
+        // 对不上、没有段头。
+        assert_eq!(unpatch("q", "@@ -1 +1 @@\n-a\n+b"), None);
+        assert_eq!(unpatch("q", "+b"), None);
     }
 }

@@ -51,11 +51,13 @@ fn a_turn_streams_text_tools_and_the_result() {
             Event::CommandDone {
                 command: "echo hi".into(),
                 exit: None,
-                status: "completed".into()
+                status: "completed".into(),
+                output: "hi".into()
             },
             Event::Step {
                 text: "Read src/a.rs".into(),
-                ok: false
+                ok: false,
+                output: "x".into()
             },
             Event::Text("O".into()),
             Event::Text("K".into()),
@@ -87,7 +89,8 @@ fn permission_requests_round_trip() {
             changes: vec![FileChange {
                 path: "a.rs".into(),
                 kind: "update".into(),
-                diff: "-x\n+y".into()
+                diff: "-x\n+y".into(),
+                original: None
             }]
         }
     );
@@ -146,4 +149,32 @@ fn interrupts_and_unknown_control_requests() {
             error: Some("error_during_execution".into())
         }]
     );
+}
+
+#[test]
+fn edits_carry_the_original_file_and_the_real_patch() {
+    let mut s = session();
+    s.ask(vec![Input::Text("edit".into())]);
+    s.handle(r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"e1","name":"Edit","input":{"file_path":"a.txt","old_string":"beta","new_string":"gamma"}}]}}"#);
+    let done = s.handle(
+        r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"e1","content":"ok"}]},"tool_use_result":{"filePath":"F:\\w\\a.txt","originalFile":"alpha\nbeta\n","structuredPatch":[{"oldStart":1,"oldLines":2,"newStart":1,"newLines":2,"lines":[" alpha","-beta","+gamma"]}]}}"#,
+    );
+    assert_eq!(
+        done.events,
+        vec![Event::Files(vec![FileChange {
+            path: "F:\\w\\a.txt".into(),
+            kind: "update".into(),
+            diff: "@@ -1,2 +1,2 @@\n alpha\n-beta\n+gamma".into(),
+            original: Some("alpha\nbeta\n".into())
+        }])]
+    );
+    s.handle(r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"w1","name":"Write","input":{"file_path":"b.txt","content":"hi"}}]}}"#);
+    let created = s.handle(
+        r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"w1","content":"ok"}]},"tool_use_result":{"type":"create","filePath":"b.txt","content":"hi","structuredPatch":[],"originalFile":null}}"#,
+    );
+    let Event::Files(changes) = &created.events[0] else {
+        panic!("{created:?}");
+    };
+    assert_eq!(changes[0].kind, "add");
+    assert_eq!(changes[0].original.as_deref(), Some(""));
 }

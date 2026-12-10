@@ -54,15 +54,28 @@ fn layout_entry(app: &App, frame: &mut Frame<'_>, entry: &Entry, width: f32) -> 
         EntryKind::Error => {
             markdown::plain(&entry.text, Style::Error, width, sizes.text, &mut measure)
         }
-        EntryKind::Code => markdown::diff(&entry.text, width, sizes.small, &mut measure),
+        EntryKind::Tool => match entry.tool.as_deref() {
+            Some(tool) if tool.open && !tool.detail.is_empty() && tool.diff => {
+                markdown::diff(&tool.detail, width, sizes.small, &mut measure)
+            }
+            Some(tool) if tool.open && !tool.detail.is_empty() => {
+                markdown::output(&tool.detail, width, sizes.small, &mut measure)
+            }
+            _ => Vec::new(),
+        },
     }
 }
+
+/// 工具块标题行的高度。
+const TOOL_H: f32 = 24.0;
 
 /// 一段的高度（不含段间距）。
 fn entry_height(entry: &Entry, rows: &[Row]) -> f32 {
     let body: f32 = rows.iter().map(|r| r.h).sum();
     match entry.kind {
         EntryKind::User => body + 2.0 * (BUBBLE - 2.0),
+        EntryKind::Tool if rows.is_empty() => TOOL_H,
+        EntryKind::Tool => TOOL_H + body + 6.0,
         _ => body,
     }
 }
@@ -178,7 +191,7 @@ pub(in crate::view) fn draw_agent_chat(app: &mut App, frame: &mut Frame<'_>) {
         (bottom - separator.bottom()).max(0.0),
     );
     app.agent.chat.transcript = transcript;
-    draw_transcript(app, frame, transcript);
+    draw_transcript(app, frame, transcript, &mut hits);
     app.agent.chat.hits = hits;
 }
 
@@ -328,7 +341,12 @@ fn diff_ink(p: &crate::theme::Palette, line: &str) -> Option<Color> {
 }
 
 /// 对话：滚到底时跟着新内容。
-fn draw_transcript(app: &mut App, frame: &mut Frame<'_>, area: Rect) {
+fn draw_transcript(
+    app: &mut App,
+    frame: &mut Frame<'_>,
+    area: Rect,
+    hits: &mut Vec<(Rect, ChatHit)>,
+) {
     if area.h <= 0.0 {
         return;
     }
@@ -371,7 +389,7 @@ fn draw_transcript(app: &mut App, frame: &mut Frame<'_>, area: Rect) {
         let rows = cache.entries[i]
             .as_ref()
             .map_or(&[][..], |(_, _, r)| r.as_slice());
-        if rows.is_empty() || entry.text.is_empty() {
+        if entry.kind != EntryKind::Tool && (rows.is_empty() || entry.text.is_empty()) {
             continue;
         }
         let label = match entry.kind {
@@ -425,7 +443,12 @@ fn draw_transcript(app: &mut App, frame: &mut Frame<'_>, area: Rect) {
             let rows = cache.entries[i]
                 .as_ref()
                 .map_or(&[][..], |(_, _, r)| r.as_slice());
-            if entry.kind == EntryKind::User {
+            if entry.kind == EntryKind::Tool
+                && let Some(tool) = entry.tool.as_deref()
+            {
+                draw_tool(app, frame, (i, tool), (x, y, width), area, hits);
+                draw_rows(app, frame, rows, (x, y + TOOL_H + 2.0), width, area);
+            } else if entry.kind == EntryKind::User {
                 frame.rounded(Rect::new(x - 4.0, y, width + 8.0, h), 8.0, p.accent_fill);
                 let inner = (x - 4.0 + BUBBLE, y + BUBBLE - 2.0);
                 draw_rows(app, frame, rows, inner, width - 2.0 * BUBBLE, area);
@@ -515,4 +538,86 @@ fn draw_rows(
         }
         y += row.h;
     }
+}
+
+/// 工具块的标题行：箭头、标题、结果，改文件的块右边有「差异」。点标题行点开或收起。
+fn draw_tool(
+    app: &App,
+    frame: &mut Frame<'_>,
+    (index, tool): (usize, &crate::app::agent::chat::Tool),
+    (x, y, width): (f32, f32, f32),
+    clip: Rect,
+    hits: &mut Vec<(Rect, ChatHit)>,
+) {
+    let p = &*app.palette;
+    let row = Rect::new(x - 4.0, y, width + 8.0, TOOL_H);
+    let (mx, my) = app.mouse_position();
+    let hovered = row.contains(mx, my) && clip.contains(mx, my);
+    frame.rounded(row, 5.0, if hovered { p.hover } else { p.group_bg });
+    let size = app.fonts.ui_small;
+    let small = Font::ui(size);
+    let base = (y + TOOL_H / 2.0 + size * 0.36).round();
+    let has_detail = !tool.detail.is_empty();
+    let arrow = match (has_detail, tool.open) {
+        (false, _) => "·",
+        (true, false) => "▸",
+        (true, true) => "▾",
+    };
+    frame.text(small, (x + 2.0, base), arrow, p.text_dim, clip);
+
+    // 右边：「差异」按钮和结果。
+    let mut right = row.right() - 6.0;
+    if tool.file.is_some() {
+        let label = t!("agent-chat-diff");
+        let w = frame.measure(small, label) + 12.0;
+        let button = Rect::new(right - w, y + 3.0, w, TOOL_H - 6.0);
+        if button.contains(mx, my) {
+            frame.rounded(button, 4.0, p.selected_unfocused);
+        }
+        frame.text(small, (button.x + 6.0, base), label, p.accent, clip);
+        if let Some(seen) = visible(button, clip) {
+            hits.push((seen, ChatHit::Diff(index)));
+        }
+        right = button.x - 4.0;
+    }
+    if !tool.result.is_empty() {
+        let ink = if tool.ok { p.text_muted } else { p.error };
+        let w = frame.measure(small, &tool.result);
+        frame.text(small, (right - w, base), &tool.result, ink, clip);
+        right -= w + 8.0;
+    }
+    let mono = Font::mono(size);
+    let title_clip = Rect::new(x + 14.0, y, (right - x - 14.0).max(0.0), TOOL_H).intersect(clip);
+    let ink = if tool.ok { p.text } else { p.error };
+    let title = ellipsize(frame, mono, &tool.title, title_clip.w);
+    frame.text(mono, (x + 14.0, base), &title, ink, title_clip);
+    if has_detail && let Some(seen) = visible(row, clip) {
+        hits.push((seen, ChatHit::Toggle(index)));
+    }
+}
+
+/// `rect` 露在 `clip` 里的部分；完全看不见时为 `None`。
+fn visible(rect: Rect, clip: Rect) -> Option<Rect> {
+    let seen = rect.intersect(clip);
+    (seen.w > 0.0 && seen.h > 0.0).then_some(seen)
+}
+
+/// 放不下时从后面截掉，加上「…」。
+fn ellipsize(frame: &mut Frame<'_>, font: Font, text: &str, room: f32) -> String {
+    if frame.measure(font, text) <= room {
+        return text.to_owned();
+    }
+    let mut out = String::new();
+    let dots = frame.measure(font, "…");
+    let mut w = 0.0;
+    for c in text.chars() {
+        let a = frame.advance(font, c);
+        if w + a + dots > room {
+            break;
+        }
+        out.push(c);
+        w += a;
+    }
+    out.push('…');
+    out
 }

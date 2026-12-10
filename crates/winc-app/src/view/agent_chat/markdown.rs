@@ -428,6 +428,16 @@ pub(crate) fn plain(
     rows
 }
 
+/// 命令或工具的输出：等宽，不着色，按代码排。
+pub(crate) fn output(
+    text: &str,
+    width: f32,
+    size: f32,
+    measure: &mut dyn FnMut(Font, &str) -> f32,
+) -> Vec<Row> {
+    code_text(text, width, size, false, measure)
+}
+
 /// 差异：加的行、删的行着色，按代码排。
 pub(crate) fn diff(
     text: &str,
@@ -435,11 +445,23 @@ pub(crate) fn diff(
     size: f32,
     measure: &mut dyn FnMut(Font, &str) -> f32,
 ) -> Vec<Row> {
+    code_text(text, width, size, true, measure)
+}
+
+fn code_text(
+    text: &str,
+    width: f32,
+    size: f32,
+    colored: bool,
+    measure: &mut dyn FnMut(Font, &str) -> f32,
+) -> Vec<Row> {
     let mut rows = Vec::new();
     let h = (size * CODE_LEADING).round();
     let start = rows.len();
     for line in text.split('\n') {
-        let style = if line.starts_with('+') && !line.starts_with("+++") {
+        let style = if !colored {
+            Style::Token(TokenKind::Text)
+        } else if line.starts_with('+') && !line.starts_with("+++") {
             Style::Added
         } else if line.starts_with('-') && !line.starts_with("---") {
             Style::Deleted

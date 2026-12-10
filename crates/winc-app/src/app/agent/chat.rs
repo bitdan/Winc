@@ -10,11 +10,15 @@
 //!
 //! 第一次提问时才启动 Agent 的进程，跟着设置 `agent.enabled`：关掉时停下。
 
+mod tools;
+
+pub(crate) use tools::Tool;
+
 use std::collections::VecDeque;
 use std::path::PathBuf;
 
 use cpui_render::Rect;
-use winc_agent::chat::{Approval, ApprovalKind, Backend, Chat, Event, FileChange, Input};
+use winc_agent::chat::{Approval, ApprovalKind, Backend, Chat, Event, Input};
 use winc_i18n::t;
 
 use crate::app::lifecycle::notice::NoticeKind;
@@ -36,6 +40,8 @@ pub(crate) struct Entry {
     pub text: String,
     /// 改过几次：绘制时据此判断折好的行还能不能用。
     pub revision: u64,
+    /// 工具块（`kind` 为 [`EntryKind::Tool`] 时）。
+    pub tool: Option<Box<tools::Tool>>,
 }
 
 /// 对话里一段的种类。
@@ -47,8 +53,8 @@ pub(crate) enum EntryKind {
     Agent,
     /// 过程：运行的命令、用的工具、审批的结果。
     Note,
-    /// 差异或命令的输出，等宽字体。
-    Code,
+    /// 工具块，见 [`tools::Tool`]。
+    Tool,
     /// 出错。
     Error,
 }
@@ -64,6 +70,10 @@ pub(crate) enum ChatHit {
     Export,
     /// 停止回答。
     Stop,
+    /// 点开或收起第几段的工具块。
+    Toggle(usize),
+    /// 在差异视图里看第几段改的文件。
+    Diff(usize),
     /// 允许最前面的审批。
     Allow,
     /// 拒绝最前面的审批。
@@ -101,11 +111,13 @@ pub(crate) struct ChatState {
     pub transcript: Rect,
     /// 上一帧整个面板的区域。
     pub area: Rect,
+    /// 本次会话改过的文件。
+    pub changes: Vec<tools::SessionChange>,
     /// 上一帧图标栏里 Agent 按钮的位置；没画时为 `None`。
     pub button: Option<Rect>,
     /// 折好的行的缓存，归绘制代码管。
     pub layout: crate::view::agent_chat::LayoutCache,
-    next_revision: u64,
+    pub(super) next_revision: u64,
 }
 
 impl Default for ChatState {
@@ -126,6 +138,7 @@ impl Default for ChatState {
             transcript: Rect::new(0.0, 0.0, 0.0, 0.0),
             area: Rect::new(0.0, 0.0, 0.0, 0.0),
             button: None,
+            changes: Vec::new(),
             layout: Default::default(),
             next_revision: 0,
         }
@@ -145,6 +158,7 @@ impl ChatState {
             kind,
             text: text.into(),
             revision: self.next_revision,
+            tool: None,
         });
     }
 
@@ -276,7 +290,16 @@ impl App {
                 EntryKind::User => format!("## {}\n\n{}\n\n", t!("agent-chat-you"), entry.text),
                 EntryKind::Agent => format!("## {}\n\n{}\n\n", chat.backend.name(), entry.text),
                 EntryKind::Note | EntryKind::Error => format!("> {}\n\n", entry.text),
-                EntryKind::Code => format!("```\n{}\n```\n\n", entry.text),
+                EntryKind::Tool => match &entry.tool {
+                    Some(tool) if !tool.detail.is_empty() => format!(
+                        "> {} {}\n\n```{}\n{}\n```\n\n",
+                        tool.title,
+                        tool.result,
+                        if tool.diff { "diff" } else { "" },
+                        tool.detail
+                    ),
+                    _ => format!("> {}\n\n", entry.text),
+                },
             };
             text.push_str(&block);
         }
@@ -295,6 +318,8 @@ impl App {
             ChatHit::New => self.new_agent_chat(),
             ChatHit::Export => self.export_agent_chat(),
             ChatHit::Stop => self.stop_agent(),
+            ChatHit::Toggle(index) => self.toggle_agent_tool(index),
+            ChatHit::Diff(index) => self.open_agent_tool_diff(index),
             ChatHit::Allow => self.answer_agent_approval(true),
             ChatHit::Deny => self.answer_agent_approval(false),
         }
@@ -467,26 +492,10 @@ impl App {
                 command,
                 exit,
                 status,
-            } => {
-                let result = match (status.as_str(), exit) {
-                    ("declined", _) => t!("agent-chat-declined").to_owned(),
-                    (_, Some(code)) => t!("agent-chat-exit-code", code = code),
-                    ("failed", None) => t!("agent-chat-failed").to_owned(),
-                    _ => t!("agent-chat-done").to_owned(),
-                };
-                chat.push(
-                    EntryKind::Note,
-                    format!("$ {} · {result}", short_command(&command)),
-                );
-            }
-            Event::Step { text, ok } => {
-                let text = match ok {
-                    true => text,
-                    false => format!("{text} · {}", t!("agent-chat-failed")),
-                };
-                chat.push(EntryKind::Note, text);
-            }
-            Event::Files(changes) => push_changes(chat, &changes),
+                output,
+            } => self.agent_command_done(&command, exit, &status, &output),
+            Event::Step { text, ok, output } => self.agent_step_done(text, ok, &output),
+            Event::Files(changes) => self.agent_files_changed(&changes),
             Event::Approval(approval) => chat.approvals.push_back(approval),
             Event::TurnDone { status, error } => match (status.as_str(), error) {
                 ("interrupted", _) => chat.push(EntryKind::Note, t!("agent-chat-interrupted")),
@@ -548,12 +557,8 @@ impl App {
                 t!("agent-chat-declined")
             },
         );
+        // 允许改的文件改完以后另有工具块，这里只记一句。
         chat.push(EntryKind::Note, format!("{what} · {result}"));
-        if let ApprovalKind::Files { changes, .. } = &approval.what
-            && accept
-        {
-            push_changes(chat, changes);
-        }
     }
 
     /// 每帧：设置关掉时停下会话。
@@ -636,21 +641,6 @@ pub(crate) fn approval_text(what: &ApprovalKind) -> String {
         ApprovalKind::Tool { name, detail } => {
             let tool = format!("{name} {detail}");
             t!("agent-chat-ask-tool", tool = tool.trim_end())
-        }
-    }
-}
-
-/// 改动的文件和差异写进对话。
-fn push_changes(chat: &mut ChatState, changes: &[FileChange]) {
-    for change in changes {
-        let line = t!(
-            "agent-chat-file",
-            path = change.path.as_str(),
-            kind = change.kind.as_str()
-        );
-        chat.push(EntryKind::Note, line);
-        if !change.diff.is_empty() {
-            chat.push(EntryKind::Code, change.diff.trim_end());
         }
     }
 }

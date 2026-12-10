@@ -218,6 +218,7 @@ impl Session {
                     .and_then(Json::as_number)
                     .map(|n| n as i64),
                 status: field("status").to_owned(),
+                output: crate::chat::clip_output(field("aggregatedOutput")),
             }),
             ("fileChange", false) => {
                 self.changes.insert(id, file_changes(item));
@@ -296,9 +297,11 @@ fn file_changes(item: &Json) -> Vec<FileChange> {
         .map(|change| {
             let field = |key: &str| change.get(key).and_then(Json::as_str).unwrap_or("");
             let kind = change.get("kind").and_then(|k| k.get("type"));
+            let kind = kind.and_then(Json::as_str).unwrap_or("update").to_owned();
             FileChange {
                 path: field("path").to_owned(),
-                kind: kind.and_then(Json::as_str).unwrap_or("update").to_owned(),
+                original: (kind == "add").then(String::new),
+                kind,
                 diff: field("diff").to_owned(),
             }
         })

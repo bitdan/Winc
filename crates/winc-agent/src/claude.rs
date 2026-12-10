@@ -140,12 +140,20 @@ impl Protocol for Session {
                 }
             }
             "user" => {
+                // 工具的结构化结果（改文件时带着改之前的内容）在消息的顶层，一条消息一个工具。
+                let result = message.get("tool_use_result");
                 for block in blocks(&message) {
                     if field(block, "type") == "tool_result" {
                         let failed = block.get("is_error").and_then(Json::as_bool) == Some(true);
                         let tool = self.tools.remove(field(block, "tool_use_id"));
                         if let Some((name, input)) = tool {
-                            out.events.push(tool_done(&name, &input, !failed));
+                            let output = result_text(block.get("content"));
+                            let done = Done {
+                                ok: !failed,
+                                output,
+                                result,
+                            };
+                            out.events.push(tool_done(&name, &input, done));
                         }
                     }
                 }
@@ -253,23 +261,87 @@ fn control_response(id: &Json, result: Result<Json, String>) -> String {
     .compact()
 }
 
+/// 工具的结果。
+struct Done<'a> {
+    ok: bool,
+    /// 交给模型的文字结果。
+    output: String,
+    /// 结构化的结果（`tool_use_result`）。
+    result: Option<&'a Json>,
+}
+
+/// 工具结果的文字：字符串，或若干 `{"type":"text"}` 块。
+fn result_text(content: Option<&Json>) -> String {
+    let text = match content {
+        Some(Json::String(text)) => text.clone(),
+        Some(Json::Array(parts)) => parts
+            .iter()
+            .filter_map(|part| part.get("text").and_then(Json::as_str))
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => String::new(),
+    };
+    crate::chat::clip_output(&text)
+}
+
 /// 工具用完了：命令、改文件和其余的工具分别交给界面。
-fn tool_done(name: &str, input: &Json, ok: bool) -> Event {
+fn tool_done(name: &str, input: &Json, done: Done<'_>) -> Event {
+    let Done { ok, output, result } = done;
     match name {
         "Bash" | "PowerShell" => Event::CommandDone {
             command: field(input, "command").to_owned(),
             exit: None,
             status: if ok { "completed" } else { "failed" }.to_owned(),
+            output,
         },
         "Edit" | "MultiEdit" | "Write" | "NotebookEdit" if ok => {
-            Event::Files(vec![edit_change(name, input)])
+            let mut change = edit_change(name, input);
+            if let Some(result) = result {
+                apply_result(&mut change, result);
+            }
+            Event::Files(vec![change])
         }
         _ => Event::Step {
             text: format!("{name} {}", detail(name, input))
                 .trim_end()
                 .to_owned(),
             ok,
+            output,
         },
+    }
+}
+
+/// 用改文件工具的结构化结果补全改动：改之前的内容（新建时为空）、实际的差异和路径。
+fn apply_result(change: &mut FileChange, result: &Json) {
+    if let Some(path) = result.get("filePath").and_then(Json::as_str) {
+        change.path = path.to_owned();
+    }
+    match result.get("originalFile") {
+        Some(Json::String(text)) => change.original = Some(text.clone()),
+        Some(Json::Null) if field(result, "type") == "create" => {
+            change.original = Some(String::new());
+            change.kind = "add".to_owned();
+        }
+        _ => {}
+    }
+    let hunks = result.get("structuredPatch").and_then(Json::as_array);
+    if let Some(hunks) = hunks.filter(|h| !h.is_empty()) {
+        let mut diff = String::new();
+        for hunk in hunks {
+            let n = |key: &str| hunk.get(key).and_then(Json::as_number).unwrap_or(0.0) as i64;
+            diff.push_str(&format!(
+                "@@ -{},{} +{},{} @@\n",
+                n("oldStart"),
+                n("oldLines"),
+                n("newStart"),
+                n("newLines")
+            ));
+            for line in hunk.get("lines").and_then(Json::as_array).unwrap_or(&[]) {
+                diff.push_str(line.as_str().unwrap_or(""));
+                diff.push('\n');
+            }
+        }
+        change.diff = diff.trim_end().to_owned();
     }
 }
 
@@ -329,6 +401,7 @@ fn edit_change(name: &str, input: &Json) -> FileChange {
         path => path,
     };
     FileChange {
+        original: None,
         path: path.to_owned(),
         kind: if name == "Write" { "add" } else { "update" }.to_owned(),
         diff: diff.trim_end().to_owned(),
