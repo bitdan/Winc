@@ -1,0 +1,190 @@
+use super::*;
+
+fn opened() -> Session {
+    let mut session = Session::default();
+    session.opening(Path::new("F:/w"));
+    session
+}
+
+fn ready(session: &mut Session) -> Handled {
+    // 第 2 个请求是 thread/start。
+    session.handle(r#"{"id":2,"result":{"thread":{"id":"t1"},"model":"gpt-x"}}"#)
+}
+
+#[test]
+fn opening_initializes_then_starts_a_thread() {
+    let mut session = Session::default();
+    let sent = session.opening(Path::new("F:/w"));
+    assert_eq!(sent.len(), 3);
+    assert!(sent[0].contains(r#""method":"initialize""#));
+    assert!(sent[0].contains(r#""name":"winc""#));
+    assert_eq!(sent[1], r#"{"method":"initialized"}"#);
+    assert!(sent[2].contains(r#""method":"thread/start""#));
+    assert!(sent[2].contains(r#""cwd":"F:/w""#));
+    assert!(!sent.iter().any(|line| line.contains("jsonrpc")));
+}
+
+#[test]
+fn questions_wait_for_the_thread_then_go_out() {
+    let mut session = opened();
+    assert!(session.ask(vec![Input::Text("hi".into())]).is_empty());
+    let handled = ready(&mut session);
+    assert_eq!(
+        handled.events,
+        vec![Event::Ready {
+            model: "gpt-x".into()
+        }]
+    );
+    assert_eq!(handled.send.len(), 1);
+    let turn = &handled.send[0];
+    assert!(turn.contains(r#""method":"turn/start""#));
+    assert!(turn.contains(r#""threadId":"t1""#));
+    assert!(turn.contains(r#""type":"text""#) && turn.contains(r#""text":"hi""#));
+
+    let image = session.ask(vec![Input::Image("F:/a.png".into())]);
+    assert!(image[0].contains(r#""type":"localImage""#));
+}
+
+#[test]
+fn a_turn_streams_text_commands_and_files() {
+    let mut session = opened();
+    ready(&mut session);
+    let lines = [
+        r#"{"method":"turn/started","params":{"threadId":"t1","turn":{"id":"u1"}}}"#,
+        r#"{"method":"item/agentMessage/delta","params":{"itemId":"m","delta":"Hel"}}"#,
+        r#"{"method":"item/agentMessage/delta","params":{"itemId":"m","delta":"lo"}}"#,
+        r#"{"method":"item/completed","params":{"item":{"type":"agentMessage","id":"m","text":"Hello"}}}"#,
+        r#"{"method":"item/started","params":{"item":{"type":"commandExecution","id":"c","command":"cargo test","status":"inProgress"}}}"#,
+        r#"{"method":"item/completed","params":{"item":{"type":"commandExecution","id":"c","command":"cargo test","status":"completed","exitCode":0}}}"#,
+        r#"{"method":"item/completed","params":{"item":{"type":"fileChange","id":"f","status":"completed","changes":[{"path":"a.rs","kind":{"type":"update","move_path":null},"diff":"@@"}]}}}"#,
+    ];
+    let events: Vec<Event> = (lines.iter())
+        .flat_map(|line| session.handle(line).events)
+        .collect();
+    assert!(session.busy());
+    assert_eq!(
+        events,
+        vec![
+            Event::TurnStarted,
+            Event::Text("Hel".into()),
+            Event::Text("lo".into()),
+            Event::MessageDone,
+            Event::Command("cargo test".into()),
+            Event::CommandDone {
+                command: "cargo test".into(),
+                exit: Some(0),
+                status: "completed".into()
+            },
+            Event::Files(vec![FileChange {
+                path: "a.rs".into(),
+                kind: "update".into(),
+                diff: "@@".into()
+            }]),
+        ]
+    );
+    let interrupt = session.interrupt();
+    assert!(interrupt[0].contains(r#""turnId":"u1""#));
+
+    let done = session.handle(
+        r#"{"method":"turn/completed","params":{"threadId":"t1","turn":{"id":"u1","status":"failed","error":{"message":"boom"}}}}"#,
+    );
+    assert_eq!(
+        done.events,
+        vec![Event::TurnDone {
+            status: "failed".into(),
+            error: Some("boom".into())
+        }]
+    );
+    assert!(!session.busy());
+    assert!(session.interrupt().is_empty());
+}
+
+#[test]
+fn approvals_carry_the_request_and_the_pending_changes() {
+    let mut session = opened();
+    ready(&mut session);
+    session.handle(r#"{"method":"item/started","params":{"item":{"type":"fileChange","id":"f","status":"inProgress","changes":[{"path":"b.rs","kind":{"type":"add"},"diff":"+x"}]}}}"#);
+    let files = session.handle(
+        r#"{"id":"r1","method":"item/fileChange/requestApproval","params":{"itemId":"f","reason":"outside"}}"#,
+    );
+    let Some(Event::Approval(approval)) = files.events.first() else {
+        panic!("{files:?}");
+    };
+    assert_eq!(approval.id, Json::String("r1".into()));
+    assert_eq!(
+        approval.what,
+        ApprovalKind::Files {
+            reason: Some("outside".into()),
+            changes: vec![FileChange {
+                path: "b.rs".into(),
+                kind: "add".into(),
+                diff: "+x".into()
+            }]
+        }
+    );
+    assert_eq!(
+        decision(&approval.id, true),
+        r#"{"id":"r1","result":{"decision":"accept"}}"#
+    );
+
+    let command = session.handle(
+        r#"{"id":7,"method":"item/commandExecution/requestApproval","params":{"itemId":"c","command":"rm -rf x"}}"#,
+    );
+    let Some(Event::Approval(approval)) = command.events.first() else {
+        panic!("{command:?}");
+    };
+    assert!(
+        matches!(&approval.what, ApprovalKind::Command { command, .. } if command == "rm -rf x")
+    );
+    assert_eq!(
+        decision(&approval.id, false),
+        r#"{"id":7,"result":{"decision":"decline"}}"#
+    );
+}
+
+#[test]
+fn unknown_server_requests_are_refused_and_errors_reported() {
+    let mut session = opened();
+    let other = session.handle(r#"{"id":9,"method":"item/tool/requestUserInput","params":{}}"#);
+    assert!(other.events.is_empty());
+    assert!(other.send[0].contains(r#""id":9"#) && other.send[0].contains("-32601"));
+
+    let retry = session.handle(
+        r#"{"method":"error","params":{"willRetry":true,"error":{"message":"Reconnecting... 2/5","additionalDetails":"502 Bad Gateway"}}}"#,
+    );
+    assert_eq!(
+        retry.events,
+        vec![Event::Retrying(
+            "Reconnecting... 2/5：502 Bad Gateway".into()
+        )]
+    );
+    let fatal = session
+        .handle(r#"{"method":"error","params":{"willRetry":false,"error":{"message":"quota"}}}"#);
+    assert_eq!(fatal.events, vec![Event::Error("quota".into())]);
+
+    let failed = session.handle(r#"{"id":2,"error":{"code":1,"message":"no auth"}}"#);
+    assert_eq!(failed.events, vec![Event::Error("no auth".into())]);
+}
+
+/// 真的启动本机的 `codex app-server`，等到会话建立（不提问，不耗额度）。需要装好并登录 Codex：
+/// `cargo test -p winc-agent -- --ignored codex_starts`。
+#[test]
+#[ignore = "需要本机的 codex"]
+fn codex_starts_and_opens_a_thread() {
+    let dir = std::env::temp_dir();
+    let codex =
+        crate::chat::Chat::start(crate::chat::Backend::Codex, &dir, || {}).expect("start codex");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while std::time::Instant::now() < deadline {
+        match codex.try_recv() {
+            Some(Event::Ready { model }) => {
+                assert!(!model.is_empty());
+                return;
+            }
+            Some(Event::Exited(error)) => panic!("exited: {error:?}"),
+            Some(Event::Error(error)) => panic!("error: {error}"),
+            _ => std::thread::sleep(std::time::Duration::from_millis(50)),
+        }
+    }
+    panic!("no thread within 30s");
+}

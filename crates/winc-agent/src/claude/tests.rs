@@ -1,0 +1,149 @@
+use super::*;
+
+fn session() -> Session {
+    Session::default()
+}
+
+#[test]
+fn a_question_is_one_user_line() {
+    let mut s = session();
+    assert!(s.opening(Path::new("F:/w")).is_empty());
+    let sent = s.ask(vec![
+        Input::Text("看看这个".into()),
+        Input::Image("F:/a.png".into()),
+    ]);
+    assert_eq!(sent.len(), 1);
+    let line = Json::parse(&sent[0]).unwrap();
+    assert_eq!(field(&line, "type"), "user");
+    let text = &blocks(&line)[0];
+    assert_eq!(field(text, "type"), "text");
+    assert!(field(text, "text").contains("看看这个") && field(text, "text").contains("a.png"));
+    assert!(s.busy());
+}
+
+#[test]
+fn a_turn_streams_text_tools_and_the_result() {
+    let mut s = session();
+    s.ask(vec![Input::Text("hi".into())]);
+    let lines = [
+        r#"{"type":"system","subtype":"hook_started"}"#,
+        r#"{"type":"system","subtype":"init","model":"claude-opus-5-5","cwd":"F:\\w"}"#,
+        r#"{"type":"stream_event","event":{"type":"content_block_start","content_block":{"type":"thinking"}}}"#,
+        r#"{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"thinking_delta","thinking":"hmm"}}}"#,
+        r#"{"type":"stream_event","event":{"type":"content_block_stop"}}"#,
+        r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"t1","name":"PowerShell","input":{"command":"echo hi"}}]}}"#,
+        r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"t2","name":"Read","input":{"file_path":"src/a.rs"}}]}}"#,
+        r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t1","content":"hi","is_error":false}]}}"#,
+        r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t2","content":"x","is_error":true}]}}"#,
+        r#"{"type":"stream_event","event":{"type":"content_block_start","content_block":{"type":"text"}}}"#,
+        r#"{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"O"}}}"#,
+        r#"{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"K"}}}"#,
+        r#"{"type":"stream_event","event":{"type":"content_block_stop"}}"#,
+        r#"{"type":"result","subtype":"success","is_error":false,"result":"OK"}"#,
+    ];
+    let events: Vec<Event> = lines.iter().flat_map(|l| s.handle(l).events).collect();
+    assert_eq!(
+        events,
+        vec![
+            Event::Ready {
+                model: "claude-opus-5-5".into()
+            },
+            Event::CommandDone {
+                command: "echo hi".into(),
+                exit: None,
+                status: "completed".into()
+            },
+            Event::Step {
+                text: "Read src/a.rs".into(),
+                ok: false
+            },
+            Event::Text("O".into()),
+            Event::Text("K".into()),
+            Event::MessageDone,
+            Event::TurnDone {
+                status: "completed".into(),
+                error: None
+            },
+        ]
+    );
+    assert!(!s.busy());
+    assert!(s.interrupt().is_empty());
+}
+
+#[test]
+fn permission_requests_round_trip() {
+    let mut s = session();
+    s.ask(vec![Input::Text("edit".into())]);
+    let asked = s.handle(
+        r#"{"type":"control_request","request_id":"r1","request":{"subtype":"can_use_tool","tool_name":"Edit","input":{"file_path":"a.rs","old_string":"x","new_string":"y"}}}"#,
+    );
+    let Some(Event::Approval(approval)) = asked.events.first() else {
+        panic!("{asked:?}");
+    };
+    assert_eq!(
+        approval.what,
+        ApprovalKind::Files {
+            reason: None,
+            changes: vec![FileChange {
+                path: "a.rs".into(),
+                kind: "update".into(),
+                diff: "-x\n+y".into()
+            }]
+        }
+    );
+    let allow = s.approve(&approval.id, true);
+    let reply = Json::parse(&allow[0]).unwrap();
+    let response = reply.get("response").unwrap();
+    assert_eq!(field(&reply, "type"), "control_response");
+    assert_eq!(field(response, "request_id"), "r1");
+    let inner = response.get("response").unwrap();
+    assert_eq!(field(inner, "behavior"), "allow");
+    assert_eq!(field(inner.get("updatedInput").unwrap(), "new_string"), "y");
+
+    let command = s.handle(
+        r#"{"type":"control_request","request_id":"r2","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"rm x","description":"clean"}}}"#,
+    );
+    let Some(Event::Approval(approval)) = command.events.first() else {
+        panic!("{command:?}");
+    };
+    assert_eq!(
+        approval.what,
+        ApprovalKind::Command {
+            command: "rm x".into(),
+            reason: Some("clean".into())
+        }
+    );
+    let deny = s.approve(&approval.id, false);
+    assert!(deny[0].contains(r#""behavior":"deny""#));
+
+    let fetch = s.handle(
+        r#"{"type":"control_request","request_id":"r3","request":{"subtype":"can_use_tool","tool_name":"WebFetch","input":{"url":"https://x"}}}"#,
+    );
+    assert!(matches!(
+        &fetch.events[0],
+        Event::Approval(Approval { what: ApprovalKind::Tool { name, detail }, .. })
+            if name == "WebFetch" && detail == "https://x"
+    ));
+}
+
+#[test]
+fn interrupts_and_unknown_control_requests() {
+    let mut s = session();
+    s.ask(vec![Input::Text("long".into())]);
+    let stop = s.interrupt();
+    assert!(stop[0].contains(r#""subtype":"interrupt""#));
+    let other = s.handle(
+        r#"{"type":"control_request","request_id":"h1","request":{"subtype":"hook_callback"}}"#,
+    );
+    assert!(other.events.is_empty());
+    assert!(other.send[0].contains(r#""subtype":"error""#) && other.send[0].contains("h1"));
+    let failed =
+        s.handle(r#"{"type":"result","subtype":"error_during_execution","is_error":true}"#);
+    assert_eq!(
+        failed.events,
+        vec![Event::TurnDone {
+            status: "failed".into(),
+            error: Some("error_during_execution".into())
+        }]
+    );
+}

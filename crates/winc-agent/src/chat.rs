@@ -1,0 +1,387 @@
+//! 和 Agent 对话：启动 Agent 的进程，在它的标准输入输出上按行收发 JSON，把对话的进展整理成
+//! 统一的 [`Event`] 交给界面。界面不必知道是哪个 Agent。
+//!
+//! 每个 Agent 一种协议（[`Protocol`]），都是官方给编辑器、SDK 用的接口：
+//!
+//! - Codex：`codex app-server`（JSON-RPC），见 [`crate::codex`]；
+//! - Claude Code：`claude -p` 的流式 JSON 输入输出，权限请求走标准输入输出（和官方 Agent SDK 一样），
+//!   见 [`crate::claude`]。
+//!
+//! 和 [`crate::Server`] 一样不用异步运行时：一个线程读标准输出，一个线程收集标准错误；有新事件时
+//! 调用启动时给的唤醒函数，界面线程用 [`Chat::try_recv`] 取走。
+
+use std::io::{self, BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex};
+use std::thread;
+
+use winc_config::Json;
+
+/// 能对话的 Agent。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Backend {
+    /// Claude Code。
+    Claude,
+    /// Codex。
+    Codex,
+}
+
+impl Backend {
+    /// 全部 Agent，按界面上的顺序。
+    pub const ALL: [Backend; 2] = [Backend::Claude, Backend::Codex];
+
+    /// 界面上的名字。
+    pub fn name(self) -> &'static str {
+        match self {
+            Backend::Claude => "Claude",
+            Backend::Codex => "Codex",
+        }
+    }
+
+    /// 命令行程序的名字。
+    fn program(self) -> &'static str {
+        match self {
+            Backend::Claude => "claude",
+            Backend::Codex => "codex",
+        }
+    }
+
+    /// 程序的参数。
+    fn args(self) -> &'static [&'static str] {
+        match self {
+            Backend::Claude => crate::claude::ARGS,
+            Backend::Codex => &["app-server"],
+        }
+    }
+
+    fn protocol(self) -> Box<dyn Protocol> {
+        match self {
+            Backend::Claude => Box::<crate::claude::Session>::default(),
+            Backend::Codex => Box::<crate::codex::Session>::default(),
+        }
+    }
+}
+
+/// 一次提问的一段输入。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Input {
+    /// 文字。
+    Text(String),
+    /// 本机的图片文件。
+    Image(PathBuf),
+}
+
+/// 一个文件的改动。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileChange {
+    /// 文件路径。
+    pub path: String,
+    /// `add`、`delete` 或 `update`。
+    pub kind: String,
+    /// 统一格式的差异。
+    pub diff: String,
+}
+
+/// 等待本端答复的审批。
+#[derive(Debug, Clone, PartialEq)]
+pub struct Approval {
+    /// 请求的编号，原样答复。
+    pub id: Json,
+    /// 要审批的内容。
+    pub what: ApprovalKind,
+}
+
+/// 审批的内容。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ApprovalKind {
+    /// 运行命令。
+    Command {
+        /// 命令行；服务端没给时为空。
+        command: String,
+        /// 原因（例如要联网）。
+        reason: Option<String>,
+    },
+    /// 修改文件。
+    Files {
+        /// 原因（例如要写工作区以外）。
+        reason: Option<String>,
+        /// 要做的改动（取自此前开始的同一项）。
+        changes: Vec<FileChange>,
+    },
+    /// 用别的工具（例如 Claude 的网页抓取、MCP 工具）。
+    Tool {
+        /// 工具名。
+        name: String,
+        /// 参数的简短说明。
+        detail: String,
+    },
+}
+
+/// 对话的进展。
+#[derive(Debug, Clone, PartialEq)]
+pub enum Event {
+    /// 会话已建立，可以提问；`model` 是 Agent 选用的模型。
+    Ready {
+        /// 模型名。
+        model: String,
+    },
+    /// 开始回答。
+    TurnStarted,
+    /// 回答的一段文字。
+    Text(String),
+    /// 一条回答说完了。
+    MessageDone,
+    /// 开始运行命令。
+    Command(String),
+    /// 命令结束：命令、退出码（没有时为 `None`）和状态（`completed`、`failed`、`declined`）。
+    ///
+    /// 带着命令：几条命令同时跑时，结束的先后和开始的不一样。
+    CommandDone {
+        /// 命令行。
+        command: String,
+        /// 退出码。
+        exit: Option<i64>,
+        /// 状态。
+        status: String,
+    },
+    /// 改了文件。
+    Files(Vec<FileChange>),
+    /// 用完了一个别的工具（读文件、搜索……）：一句说明和是否成功。
+    Step {
+        /// 说明，例如「Read src/main.rs」。
+        text: String,
+        /// 是否成功。
+        ok: bool,
+    },
+    /// 需要本端审批，用 [`Chat::approve`] 答复。
+    Approval(Approval),
+    /// 这一轮结束：状态（`completed`、`interrupted`、`failed`）和出错时的说明。
+    TurnDone {
+        /// 状态。
+        status: String,
+        /// 出错的说明。
+        error: Option<String>,
+    },
+    /// 出错了，Agent 正在自动重试（例如「Reconnecting... 2/5」和原因）。
+    Retrying(String),
+    /// 出错（不会自动重试的）。
+    Error(String),
+    /// Agent 的进程退出了；带标准错误的最后一行。
+    Exited(Option<String>),
+}
+
+/// 一种 Agent 的协议：不碰进程，便于测试。每个方法返回要发给 Agent 的若干行。
+pub(crate) trait Protocol: Send {
+    /// 启动后马上要发的消息（握手、建立会话）。
+    fn opening(&mut self, cwd: &Path) -> Vec<String>;
+    /// 提问。
+    fn ask(&mut self, input: Vec<Input>) -> Vec<String>;
+    /// 打断正在进行的一轮。
+    fn interrupt(&mut self) -> Vec<String>;
+    /// 答复审批 `id`。
+    fn approve(&mut self, id: &Json, accept: bool) -> Vec<String>;
+    /// 是否正在回答。
+    fn busy(&self) -> bool;
+    /// 处理 Agent 送来的一行。
+    fn handle(&mut self, line: &str) -> Handled;
+}
+
+/// 处理一条消息的结果。
+#[derive(Debug, Default, PartialEq)]
+pub(crate) struct Handled {
+    pub events: Vec<Event>,
+    pub send: Vec<String>,
+}
+
+/// 运行中的 Agent。释放时关掉它的标准输入（它随之退出），并结束进程。
+pub struct Chat {
+    backend: Backend,
+    child: Child,
+    shared: Arc<Shared>,
+    events: Receiver<Event>,
+}
+
+impl std::fmt::Debug for Chat {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Chat")
+            .field("backend", &self.backend)
+            .finish()
+    }
+}
+
+struct Shared {
+    protocol: Mutex<Box<dyn Protocol>>,
+    stdin: Mutex<Option<ChildStdin>>,
+}
+
+impl Shared {
+    fn send(&self, lines: Vec<String>) {
+        if lines.is_empty() {
+            return;
+        }
+        let mut stdin = self.stdin.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(pipe) = stdin.as_mut() {
+            for line in lines {
+                if writeln!(pipe, "{line}")
+                    .and_then(|()| pipe.flush())
+                    .is_err()
+                {
+                    *stdin = None;
+                    return;
+                }
+            }
+        }
+    }
+
+    fn protocol(&self) -> std::sync::MutexGuard<'_, Box<dyn Protocol>> {
+        self.protocol.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+impl Chat {
+    /// 在目录 `cwd` 启动 `backend` 并建立会话。有新事件时调用 `wake`。
+    ///
+    /// # Errors
+    ///
+    /// 找不到程序或无法启动时返回错误。
+    pub fn start(
+        backend: Backend,
+        cwd: &Path,
+        wake: impl Fn() + Send + Sync + 'static,
+    ) -> io::Result<Self> {
+        let mut command = program_command(backend.program(), backend.args());
+        // 从 Claude Code 里启动的 Winc 带着这些变量：`claude` 看到会以为自己嵌在另一个会话里。
+        for name in ["CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT"] {
+            command.env_remove(name);
+        }
+        command
+            .current_dir(cwd)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = command.spawn()?;
+        let (Some(stdin), Some(stdout), Some(stderr)) =
+            (child.stdin.take(), child.stdout.take(), child.stderr.take())
+        else {
+            let _ = child.kill();
+            return Err(io::Error::other(format!("{} 没有管道", backend.program())));
+        };
+        let shared = Arc::new(Shared {
+            protocol: Mutex::new(backend.protocol()),
+            stdin: Mutex::new(Some(stdin)),
+        });
+        let opening = shared.protocol().opening(cwd);
+        shared.send(opening);
+
+        let last_error = Arc::new(Mutex::new(None::<String>));
+        let errors = last_error.clone();
+        thread::Builder::new()
+            .name(format!("{}-stderr", backend.program()))
+            .spawn(move || {
+                for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+                    if !line.trim().is_empty() {
+                        *errors.lock().unwrap_or_else(|e| e.into_inner()) = Some(line);
+                    }
+                }
+            })?;
+
+        let (tx, events) = mpsc::channel();
+        let reader = shared.clone();
+        let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(wake);
+        thread::Builder::new()
+            .name(format!("{}-stdout", backend.program()))
+            .spawn(move || read(stdout, &reader, &tx, &*wake, &last_error))?;
+        Ok(Self {
+            backend,
+            child,
+            shared,
+            events,
+        })
+    }
+
+    /// 对话的 Agent。
+    pub fn backend(&self) -> Backend {
+        self.backend
+    }
+
+    /// 提问。会话还没建立时排队，建立后发出。
+    pub fn ask(&self, input: Vec<Input>) {
+        let send = self.shared.protocol().ask(input);
+        self.shared.send(send);
+    }
+
+    /// 打断正在进行的一轮。
+    pub fn interrupt(&self) {
+        let send = self.shared.protocol().interrupt();
+        self.shared.send(send);
+    }
+
+    /// 答复审批 `id`：允许或拒绝。
+    pub fn approve(&self, id: &Json, accept: bool) {
+        let send = self.shared.protocol().approve(id, accept);
+        self.shared.send(send);
+    }
+
+    /// 是否正在回答。
+    pub fn busy(&self) -> bool {
+        self.shared.protocol().busy()
+    }
+
+    /// 取一个事件；没有时为 `None`。
+    pub fn try_recv(&self) -> Option<Event> {
+        self.events.try_recv().ok()
+    }
+}
+
+impl Drop for Chat {
+    fn drop(&mut self) {
+        *self.shared.stdin.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn read(
+    stdout: std::process::ChildStdout,
+    shared: &Shared,
+    tx: &Sender<Event>,
+    wake: &(dyn Fn() + Send + Sync),
+    last_error: &Mutex<Option<String>>,
+) {
+    for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+        let handled = shared.protocol().handle(&line);
+        shared.send(handled.send);
+        if handled.events.is_empty() {
+            continue;
+        }
+        for event in handled.events {
+            if tx.send(event).is_err() {
+                return;
+            }
+        }
+        wake();
+    }
+    let error = last_error.lock().unwrap_or_else(|e| e.into_inner()).take();
+    let _ = tx.send(Event::Exited(error));
+    wake();
+}
+
+/// 运行命令行程序 `program`。Windows 上 npm 装的程序是 `.cmd`，经 `cmd /C` 才找得到；不弹控制台
+/// 窗口。
+fn program_command(program: &str, args: &[&str]) -> Command {
+    #[cfg(windows)]
+    {
+        let mut command = Command::new("cmd");
+        command.args(["/D", "/C", program]).args(args);
+        std::os::windows::process::CommandExt::creation_flags(&mut command, 0x0800_0000);
+        command
+    }
+    #[cfg(not(windows))]
+    {
+        let mut command = Command::new(program);
+        command.args(args);
+        command
+    }
+}
