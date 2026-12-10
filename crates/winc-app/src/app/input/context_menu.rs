@@ -138,6 +138,8 @@ pub enum MenuCommand {
     /// 只在该目录中做全局搜索。
     FindInFolder,
     CopyPath,
+    /// 加进 Agent 对话的附件，见 `crate::app::agent::chat`。
+    AttachToAgent,
     CopyRelativePath,
     CopyFileName,
     /// 将文件树中选中的文件复制为 Markdown 提示词。
@@ -773,6 +775,7 @@ impl MenuCommand {
             MenuCommand::OpenInTerminal => Action::OpenInTerminal,
             MenuCommand::FindInFolder => Action::FindInFolder,
             MenuCommand::CopyPath => Action::CopyPath,
+            MenuCommand::AttachToAgent => Action::AttachToAgent,
             MenuCommand::CopyRelativePath => Action::CopyRelativePath,
             MenuCommand::CopyAsPrompt => Action::CopyAsPrompt,
             MenuCommand::CopyReference => Action::CopyReference,

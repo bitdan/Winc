@@ -426,6 +426,7 @@ impl App {
             CompareWithSaved => self.compare_with_saved(),
             SendToAgent => self.agent_mention(),
             AgentChat => self.open_agent_chat(),
+            AttachToAgent => self.attach_current_to_agent(),
             StopAgent => self.stop_agent(),
 
             // 日志里 `⌘F` 是提交筛选输入框，不进入分支、标签搜索。

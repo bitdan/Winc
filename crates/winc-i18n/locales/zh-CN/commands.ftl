@@ -205,6 +205,7 @@ cmd-fix = 修复问题
 cmd-compare-with-clipboard = 与剪贴板比较
 cmd-compare-with-saved = 与已保存的版本比较
 cmd-send-to-agent = 发送给 Agent
+cmd-attach-to-agent = Agent：添加到对话
 cmd-agent-chat = Agent：聊天
 cmd-stop-agent = Agent：停止回答
 cmd-find = 查找

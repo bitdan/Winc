@@ -32,6 +32,7 @@ pub const ACTIONS: &[Action] = {
         CompareWithSaved,
         SendToAgent,
         AgentChat,
+        AttachToAgent,
         StopAgent,
         Find,
         Replace,

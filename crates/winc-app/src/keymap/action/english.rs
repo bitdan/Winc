@@ -206,6 +206,7 @@ impl Action {
             CompareWithSaved => "Compare with Saved Version",
             SendToAgent => "Send to Agent",
             AgentChat => "Agent Chat",
+            AttachToAgent => "Add to Agent Chat",
             StopAgent => "Stop Agent",
             Find => "Find",
             Replace => "Replace",

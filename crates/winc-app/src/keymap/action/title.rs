@@ -214,6 +214,7 @@ impl Action {
             CompareWithSaved => t!("cmd-compare-with-saved"),
             SendToAgent => t!("cmd-send-to-agent"),
             AgentChat => t!("cmd-agent-chat"),
+            AttachToAgent => t!("cmd-attach-to-agent"),
             StopAgent => t!("cmd-stop-agent"),
             Find => t!("cmd-find"),
             Replace => t!("cmd-replace"),

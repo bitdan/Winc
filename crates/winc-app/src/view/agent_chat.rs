@@ -171,13 +171,8 @@ pub(in crate::view) fn draw_agent_chat(app: &mut App, frame: &mut Frame<'_>) {
     }
     let mut bottom = input.y - 6.0;
 
-    // 带上的选区或图片。
-    if let Some(attached) = app.agent_chat_attachment() {
-        let row = Rect::new(area.x + PAD, bottom - SMALL_LINE, box_w, SMALL_LINE);
-        let text = format!("↳ {attached}");
-        ui_text_small(frame, app, row.x, row, &text, p.text_dim, row);
-        bottom = row.y - 4.0;
-    }
+    // 附件标签。
+    bottom = draw_attachments(app, frame, (area, bottom), &mut hits);
 
     // 本次会话的改动。
     if !app.agent.chat.changes.is_empty() {
@@ -784,7 +779,8 @@ fn draw_mention(
         );
         return;
     }
-    for (index, (path, _)) in mention.results.iter().enumerate() {
+    for (index, candidate) in mention.results.iter().enumerate() {
+        let path = candidate.shown.trim_end_matches('/');
         let row = Rect::new(
             card.x + 4.0,
             card.y + 4.0 + index as f32 * row_h,
@@ -799,9 +795,16 @@ fn draw_mention(
         let base = (row.y + row.h / 2.0 + size * 0.36).round();
         let (dir, name) = match path.rsplit_once('/') {
             Some((dir, name)) => (dir, name),
-            None => ("", path.as_str()),
+            None => ("", path),
         };
-        let end = frame.text(small, (row.x + 8.0, base), name, p.text, card);
+        let icon = if candidate.dir { "▸ " } else { "" };
+        let name = format!("{icon}{name}{}", if candidate.dir { "/" } else { "" });
+        let ink = if candidate.extra && !candidate.dir {
+            p.text_muted
+        } else {
+            p.text
+        };
+        let end = frame.text(small, (row.x + 8.0, base), &name, ink, card);
         if !dir.is_empty() {
             let room = (row.right() - end - 18.0).max(0.0);
             let dir = ellipsize(frame, small, dir, room);
@@ -809,4 +812,89 @@ fn draw_mention(
         }
         hits.push((row, ChatHit::Mention(index)));
     }
+}
+
+/// 附件标签的高度。
+const CHIP_H: f32 = 22.0;
+
+/// 输入框上方的附件标签：加上的在前，跟着编辑器的画得淡一些；放不下时折到上一行。每个标签右边
+/// 一个 `×`。返回上边。
+fn draw_attachments(
+    app: &App,
+    frame: &mut Frame<'_>,
+    (area, bottom): (Rect, f32),
+    hits: &mut Vec<(Rect, ChatHit)>,
+) -> f32 {
+    let chat = &app.agent.chat;
+    let mut chips: Vec<(String, ChatHit, bool, bool)> = (chat.attachments.iter().enumerate())
+        .map(|(i, a)| {
+            let image = matches!(a, crate::app::agent::chat::Attachment::Image(_));
+            (app.attachment_label(a), ChatHit::Detach(i), false, image)
+        })
+        .collect();
+    if let Some(live) = app.agent_shown_live() {
+        let image = matches!(live, crate::app::agent::chat::Attachment::Image(_));
+        chips.push((
+            app.attachment_label(&live),
+            ChatHit::DismissLive,
+            true,
+            image,
+        ));
+    }
+    if chips.is_empty() {
+        return bottom;
+    }
+    let p = &*app.palette;
+    let size = app.fonts.ui_small;
+    let small = Font::ui(size);
+    let (mx, my) = app.mouse_position();
+    let left = area.x + PAD;
+    let right = area.right() - PAD;
+    // 先排好行，再从下往上画。
+    let mut rows: Vec<Vec<(f32, usize)>> = vec![Vec::new()];
+    let mut x = left;
+    for (i, (label, _, _, image)) in chips.iter().enumerate() {
+        let icon = if *image { "▣ " } else { "" };
+        let text_w = frame
+            .measure(small, &format!("{icon}{label}"))
+            .min(right - left - 30.0);
+        let w = text_w + 30.0;
+        if x + w > right && x > left {
+            rows.push(Vec::new());
+            x = left;
+        }
+        if let Some(row) = rows.last_mut() {
+            row.push((w, i));
+        }
+        x += w + 4.0;
+    }
+    let top = bottom - rows.len() as f32 * (CHIP_H + 4.0);
+    for (r, row) in rows.iter().enumerate() {
+        let y = top + r as f32 * (CHIP_H + 4.0);
+        let mut x = left;
+        for &(w, i) in row {
+            let (label, hit, live, image) = &chips[i];
+            let chip = Rect::new(x, y, w, CHIP_H);
+            if *live {
+                frame.rounded(chip.inset(-1.0, -1.0), 5.0, p.border);
+                frame.rounded(chip, 4.0, p.editor_bg);
+            } else {
+                frame.rounded(chip, 4.0, p.selected_unfocused);
+            }
+            let base = (y + CHIP_H / 2.0 + size * 0.36).round();
+            let icon = if *image { "▣ " } else { "" };
+            let ink = if *live { p.text_muted } else { p.text };
+            let clip = Rect::new(chip.x, chip.y, w - 18.0, CHIP_H);
+            let text = ellipsize(frame, small, &format!("{icon}{label}"), w - 30.0);
+            frame.text(small, (chip.x + 8.0, base), &text, ink, clip);
+            let close = Rect::new(chip.right() - 18.0, y + 3.0, 15.0, CHIP_H - 6.0);
+            if close.contains(mx, my) {
+                frame.rounded(close, 3.0, p.hover);
+            }
+            frame.text(small, (close.x + 3.5, base), "×", p.text_dim, chip);
+            hits.push((close, *hit));
+            x += w + 4.0;
+        }
+    }
+    top - 2.0
 }

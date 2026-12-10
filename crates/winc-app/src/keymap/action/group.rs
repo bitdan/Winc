@@ -199,6 +199,7 @@ impl Action {
             | CompareWithSaved
             | SendToAgent
             | AgentChat
+            | AttachToAgent
             | StopAgent => Group::Edit,
             Find | Replace | FindNext | FindPrevious | HighlightWord | ClearWordHighlights
             | ReplaceOne | ReplaceAll | SelectAllMatches | ToggleCase | ToggleWord

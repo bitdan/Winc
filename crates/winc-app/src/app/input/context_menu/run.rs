@@ -34,6 +34,10 @@ impl App {
         if !MenuEntry::offers(&menu.entries, command) {
             return;
         }
+        if command == MenuCommand::AttachToAgent {
+            self.attach_menu_target_to_agent(&menu.target);
+            return;
+        }
 
         // 选择器里的菜单选了一项：操作开始，选择器不再需要；取消时选择器留着。
         if matches!(

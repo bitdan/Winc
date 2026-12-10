@@ -980,6 +980,7 @@ impl App {
                 crate::app::git::branch::tag_ops(*index, self.git.branch.running.is_some())
             }
         };
+        let entries = self.with_agent_menu_item(&target, entries);
 
         // 菜单所指的文件在远端主机上：不列出只能在本机执行的项。
         let place = match &target {

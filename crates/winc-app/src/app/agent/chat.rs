@@ -10,14 +10,15 @@
 //!
 //! 第一次提问时才启动 Agent 的进程，跟着设置 `agent.enabled`：关掉时停下。
 
+mod attach;
 mod mention;
 mod tools;
 
+pub(crate) use attach::Attachment;
 pub(crate) use mention::MENTION_ROWS;
 pub(crate) use tools::Tool;
 
 use std::collections::VecDeque;
-use std::path::PathBuf;
 
 use cpui_render::Rect;
 use winc_agent::chat::{Approval, ApprovalKind, Backend, Chat, Event, Input};
@@ -90,6 +91,10 @@ pub(crate) enum ChatHit {
     Discard(usize),
     /// 选第几个 `@文件` 候选。
     Mention(usize),
+    /// 拿掉第几个附件。
+    Detach(usize),
+    /// 跟着编辑器的附件不再带上。
+    DismissLive,
     /// 允许最前面的审批。
     Allow,
     /// 拒绝最前面的审批。
@@ -127,6 +132,10 @@ pub(crate) struct ChatState {
     pub transcript: Rect,
     /// 上一帧整个面板的区域。
     pub area: Rect,
+    /// 加上的附件。
+    pub attachments: Vec<attach::Attachment>,
+    /// 点了 `×` 的跟着编辑器的附件：编辑器里的选区还是它时不再带上。
+    pub live_dismissed: Option<attach::Attachment>,
     /// 正在补全的 `@文件`。
     pub mention: Option<mention::Mention>,
     /// 按 `Esc` 关掉了补全的 `@` 的位置：光标离开这个 `@` 之前不再弹出。
@@ -165,6 +174,8 @@ impl Default for ChatState {
             changes: Vec::new(),
             mention: None,
             mention_closed: None,
+            attachments: Vec::new(),
+            live_dismissed: None,
             changes_open: false,
             confirm_discard: false,
             layout: Default::default(),
@@ -361,6 +372,8 @@ impl App {
                 self.discard_agent_change(index);
             }
             ChatHit::Mention(index) => self.accept_agent_mention(index),
+            ChatHit::Detach(index) => self.detach_agent(index),
+            ChatHit::DismissLive => self.dismiss_agent_live(),
             ChatHit::Allow => self.answer_agent_approval(true),
             ChatHit::Deny => self.answer_agent_approval(false),
         }
@@ -410,81 +423,33 @@ impl App {
             self.flash(t!("agent-chat-busy"));
             return;
         }
-        let (context, image) = self.agent_chat_context();
+        let attachments = self.agent_attachments_to_send();
         let files = self.agent_mentioned_files(&text);
+        let (message, images) = attach::compose(self, &text, &attachments, files);
+        let labels: Vec<String> = (attachments.iter())
+            .map(|a| self.attachment_label(a))
+            .collect();
         if self.agent.chat.chat.is_none() && !self.start_agent_chat() {
             return;
         }
         let chat = &mut self.agent.chat;
         chat.input = TextField::default();
         chat.mention = None;
+        chat.attachments.clear();
+        chat.live_dismissed = None;
         chat.follow = true;
-        let mut shown = text.clone();
-        if let Some((label, _)) = &context {
-            shown.push_str(&format!("\n\n{label}"));
-        }
-        if let Some(image) = &image {
-            shown.push_str(&format!("\n\n{}", image.display()));
+        let mut shown = text;
+        if !labels.is_empty() {
+            shown.push_str(&format!("\n\n↳ {}", labels.join(" · ")));
         }
         chat.push(EntryKind::User, shown);
 
-        let mut message = text;
-        if !files.is_empty() {
-            let list: Vec<String> = files.iter().map(|f| format!("- {f}")).collect();
-            message.push_str(&format!(
-                "\n\n{}\n{}",
-                t!("agent-chat-mentioned"),
-                list.join("\n")
-            ));
-        }
-        if let Some((label, code)) = context {
-            message.push_str(&format!("\n\n{label}\n```\n{code}\n```"));
-        }
         let mut input = vec![Input::Text(message)];
-        input.extend(image.map(Input::Image));
+        input.extend(images.into_iter().map(Input::Image));
         if let Some(session) = &chat.chat {
             session.ask(input);
         }
         self.request_redraw();
-    }
-
-    /// 输入框上方要写的「带上了什么」；没有时为 `None`。
-    pub(crate) fn agent_chat_attachment(&self) -> Option<String> {
-        let (context, image) = self.agent_chat_context();
-        context
-            .map(|(label, _)| label)
-            .or_else(|| image.map(|p| t!("agent-chat-image", path = p.display().to_string())))
-    }
-
-    /// 编辑区当前标签带给 Agent 的内容：选中的代码（说明和代码），或当前的图片。
-    fn agent_chat_context(&self) -> (Option<(String, String)>, Option<PathBuf>) {
-        let Some(doc) = self.editor.active() else {
-            return (None, None);
-        };
-        let path = doc.path.clone();
-        if doc.picture.is_some() {
-            return (None, path);
-        }
-        let (Some(path), Some(rope)) = (path, doc.text().rope()) else {
-            return (None, None);
-        };
-        let len = rope.len_chars();
-        let (from, to) = (doc.selection.from().min(len), doc.selection.to().min(len));
-        if from == to {
-            return (None, None);
-        }
-        let code = rope.slice(from..to.min(from + CONTEXT_LIMIT)).to_string();
-        let (first, last) = (rope.char_to_line(from) + 1, rope.char_to_line(to) + 1);
-        let name = self.editor.root().map_or(path.as_path(), |root| {
-            path.strip_prefix(root).unwrap_or(&path)
-        });
-        let label = t!(
-            "agent-chat-context",
-            path = name.display().to_string(),
-            first = first,
-            last = last
-        );
-        (Some((label, code)), None)
     }
 
     /// 在打开的目录（没有时在当前目录）启动选中的 Agent；失败时提示，返回是否启动了。

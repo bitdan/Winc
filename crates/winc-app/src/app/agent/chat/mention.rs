@@ -1,7 +1,12 @@
-//! 输入框里的 `@文件`：输入 `@` 后弹出文件补全（用快速打开的文件表打分），选中后写成
-//! `@相对路径`。发送时把写到的、确实存在的文件列在问题后面，Agent 自己去读。
+//! 输入框里的 `@文件`：输入 `@` 后弹出文件补全，选中的文件成为输入框上方的附件标签，文件夹则
+//! 接着往里补全。候选来自三处：
+//! - 快速打开的文件表（按查询打分；它不收 Git 忽略的文件）；
+//! - 查询里带 `/` 时，直接列出磁盘上那个目录（忽略的文件、文件夹也在）；
+//! - 打开着的标签。
+//!
+//! 手写的 `@相对路径` 发送时也照样列在问题后面，Agent 自己去读。
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use winit::keyboard::{Key, NamedKey};
 
@@ -17,10 +22,23 @@ pub(crate) struct Mention {
     pub start: usize,
     /// `@` 之后、光标之前的文字。
     pub query: String,
-    /// 候选：显示的相对路径和完整路径。
-    pub results: Vec<(String, PathBuf)>,
+    /// 候选。
+    pub results: Vec<Candidate>,
     /// 选中的候选。
     pub selected: usize,
+}
+
+/// 一个补全候选。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Candidate {
+    /// 显示的相对路径（以 `/` 分隔，文件夹以 `/` 结尾）。
+    pub shown: String,
+    /// 完整路径。
+    pub path: PathBuf,
+    /// 是文件夹。
+    pub dir: bool,
+    /// 不在快速打开的文件表里（例如 Git 忽略的文件）。
+    pub extra: bool,
 }
 
 /// 光标前正在写的 `@查询`：`@` 在开头或空白之后，`@` 到光标之间没有空白。返回 `@` 的位置和
@@ -75,17 +93,7 @@ impl App {
             return;
         }
         let query = query.to_owned();
-        let index = &mut self.overlays.picker.index;
-        let mut results = Vec::new();
-        if index.is_ready() {
-            for at in index.search(&query).into_iter().take(MENTION_ROWS) {
-                if let (Some(file), Some(path)) = (index.file(at), index.absolute(at)) {
-                    results.push((file.path.to_owned(), path));
-                }
-            }
-            // 快速打开下次从头算，不接着这次的查询缩小范围。
-            index.forget_query();
-        }
+        let results = self.mention_candidates(&query);
         self.agent.chat.mention = Some(Mention {
             start,
             query,
@@ -121,21 +129,92 @@ impl App {
         true
     }
 
-    /// 把第 `index` 个候选写进输入框，替换 `@查询`。
+    /// 选第 `index` 个候选：`@查询` 从输入框里拿掉，文件成为附件；文件夹写成 `@文件夹/` 接着
+    /// 补全。
     pub(in crate::app) fn accept_agent_mention(&mut self, index: usize) {
         let Some(mention) = self.agent.chat.mention.take() else {
             return;
         };
-        let Some((path, _)) = mention.results.get(index) else {
+        let Some(candidate) = mention.results.get(index).cloned() else {
             return;
         };
         let field = &mut self.agent.chat.input;
         let caret = field.caret();
         field.set_caret(mention.start, false);
         field.set_caret(caret, true);
-        field.insert(&format!("@{path} "));
+        if candidate.dir {
+            field.insert(&format!("@{}", candidate.shown));
+        } else {
+            field.delete(crate::field::Unit::Char, false);
+            if !self
+                .agent
+                .chat
+                .attachments
+                .contains(&super::Attachment::File(candidate.path.clone()))
+            {
+                (self.agent.chat.attachments).push(super::Attachment::File(candidate.path));
+            }
+        }
         self.reset_blink();
         self.request_redraw();
+    }
+
+    /// `@查询` 的候选，见模块说明。最多 [`MENTION_ROWS`] 个，不重复。
+    fn mention_candidates(&mut self, query: &str) -> Vec<Candidate> {
+        let root = self.editor.root().map(Path::to_path_buf);
+        let mut out: Vec<Candidate> = Vec::new();
+        let push = |out: &mut Vec<Candidate>, candidate: Candidate| {
+            if out.len() < MENTION_ROWS && !out.iter().any(|c| c.path == candidate.path) {
+                out.push(candidate);
+            }
+        };
+        // 带 `/` 的查询：先列那个目录。
+        if let Some(root) = &root
+            && let Some((dir, rest)) = query.replace('\\', "/").rsplit_once('/')
+        {
+            for candidate in list_dir(root, dir, rest) {
+                push(&mut out, candidate);
+            }
+        }
+        let index = &mut self.overlays.picker.index;
+        if index.is_ready() {
+            for at in index.search(query) {
+                if let (Some(file), Some(path)) = (index.file(at), index.absolute(at)) {
+                    let candidate = Candidate {
+                        shown: file.path.to_owned(),
+                        path,
+                        dir: false,
+                        extra: false,
+                    };
+                    push(&mut out, candidate);
+                }
+            }
+            // 快速打开下次从头算，不接着这次的查询缩小范围。
+            index.forget_query();
+        }
+        // 打开着的标签：文件表里没有的（忽略的文件、工作区外的文件）也能选到。
+        let needle = query.to_lowercase();
+        for doc in &self.editor.documents {
+            let Some(path) = doc.path.as_deref() else {
+                continue;
+            };
+            let shown = root
+                .as_deref()
+                .and_then(|r| path.strip_prefix(r).ok())
+                .unwrap_or(path)
+                .to_string_lossy()
+                .replace('\\', "/");
+            if shown.to_lowercase().contains(&needle) {
+                let candidate = Candidate {
+                    shown,
+                    path: path.to_path_buf(),
+                    dir: false,
+                    extra: true,
+                };
+                push(&mut out, candidate);
+            }
+        }
+        out
     }
 
     /// 问题里写到的、确实存在的文件（相对于打开的目录）。
@@ -155,6 +234,38 @@ impl App {
     }
 }
 
+/// 列出 `root` 下的目录 `dir` 里名字含有 `rest`（不分大小写）的项：文件夹在前，再按名字。
+fn list_dir(root: &Path, dir: &str, rest: &str) -> Vec<Candidate> {
+    let Ok(entries) = std::fs::read_dir(root.join(dir)) else {
+        return Vec::new();
+    };
+    let needle = rest.to_lowercase();
+    let mut out: Vec<Candidate> = entries
+        .filter_map(Result::ok)
+        .filter_map(|entry| {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name == ".git" || !name.to_lowercase().contains(&needle) {
+                return None;
+            }
+            let is_dir = entry.file_type().ok()?.is_dir();
+            let prefix = if dir.is_empty() {
+                String::new()
+            } else {
+                format!("{dir}/")
+            };
+            let shown = format!("{prefix}{name}{}", if is_dir { "/" } else { "" });
+            Some(Candidate {
+                shown,
+                path: entry.path(),
+                dir: is_dir,
+                extra: true,
+            })
+        })
+        .collect();
+    out.sort_by(|a, b| b.dir.cmp(&a.dir).then_with(|| a.shown.cmp(&b.shown)));
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -167,6 +278,24 @@ mod tests {
         assert_eq!(mention_query("a@b", 3), None);
         assert_eq!(mention_query("@a b", 4), None);
         assert_eq!(mention_query("x @a", 1), None);
+    }
+
+    #[test]
+    fn listing_finds_ignored_files_and_folders() {
+        let dir = std::env::temp_dir().join(format!("winc-mention-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("docs/sub")).unwrap();
+        std::fs::write(dir.join("docs/agent-ide-todo.md"), "x").unwrap();
+        std::fs::write(dir.join("docs/other.txt"), "x").unwrap();
+        let found = list_dir(&dir, "docs", "");
+        let shown: Vec<&str> = found.iter().map(|c| c.shown.as_str()).collect();
+        assert_eq!(
+            shown,
+            ["docs/sub/", "docs/agent-ide-todo.md", "docs/other.txt"]
+        );
+        assert!(found[0].dir);
+        let todo = list_dir(&dir, "docs", "TODO");
+        assert_eq!(todo.len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -205,6 +205,7 @@ cmd-fix = Fix Problems
 cmd-compare-with-clipboard = Compare with Clipboard
 cmd-compare-with-saved = Compare with Saved Version
 cmd-send-to-agent = Send to Agent
+cmd-attach-to-agent = Agent: Add to Chat
 cmd-agent-chat = Agent: Chat
 cmd-stop-agent = Agent: Stop Answering
 cmd-find = Find

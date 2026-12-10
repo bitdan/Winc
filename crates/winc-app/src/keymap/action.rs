@@ -272,6 +272,8 @@ pub enum Action {
     SendToAgent,
     /// 打开右侧辅助栏的 Agent 聊天（Claude Code、Codex），见 `crate::app::agent::chat`。
     AgentChat,
+    /// 把选中的代码（没有选区时整个文件，图片则是图片）加进 Agent 对话的附件。
+    AttachToAgent,
     /// 打断 Agent 正在进行的回答。
     StopAgent,
 
