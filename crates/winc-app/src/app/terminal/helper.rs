@@ -542,6 +542,7 @@ impl App {
         let scrollback = self.config.terminal_scrollback.unwrap_or(SCROLLBACK);
         let prompt = self.config.terminal_prompt != Some(false);
         let git_editor = self.config.terminal_git_editor == Some(true);
+        let agent_port = self.agent_port();
         let outputs_dir = self.terminal_outputs_dir();
         let t = &mut self.terminal;
         // 先拿出来：建标签时要改各栏，最后放回去。
@@ -617,7 +618,7 @@ impl App {
                     args: launch.args,
                     login: launch.login,
                     cwd: launch.cwd,
-                    env: environment(prompt, &python, git_editor),
+                    env: environment(prompt, &python, git_editor, agent_port),
                     scrollback,
                     size,
                     integration: integration.clone(),
@@ -1341,16 +1342,22 @@ pub(crate) const TERMINAL_ENV: &str = "WINC_TERMINAL";
 /// 返回给终端的环境变量；`prompt` 为假时加上 `WINC_PROMPT=0`，`python` 不加载环境时加上
 /// `WINC_PYTHON=0`，加载用户选择的环境时用 `WINC_PYTHON_ENV` 写明环境的目录；集成脚本据此决定
 /// 是否替换默认提示符、加载哪个 Python 环境。`git_editor` 为真时 `GIT_EDITOR` 指向本应用。
+///
+/// `agent_port` 是本窗口 Agent 接入的端口（见 `crate::app::agent`）：有时写进
+/// `CLAUDE_CODE_SSE_PORT`，终端里运行的 `claude` 直接连上本窗口。
 pub(super) fn environment(
     prompt: bool,
     python: &TermPython,
     git_editor: bool,
+    agent_port: Option<u16>,
 ) -> Vec<(Vec<u8>, Vec<u8>)> {
     let ours = [
         "WINC_PROMPT",
         "WINC_PYTHON",
         "WINC_PYTHON_ENV",
         TERMINAL_ENV,
+        crate::app::agent::PORT_ENV,
+        crate::app::agent::ENABLE_ENV,
     ];
     let editor = git_editor.then(editor_command).flatten();
     let mut env: Vec<_> = std::env::vars_os()
@@ -1368,6 +1375,7 @@ pub(super) fn environment(
     if !prompt {
         env.push((b"WINC_PROMPT".to_vec(), b"0".to_vec()));
     }
+    env.extend(crate::app::agent::terminal_env(agent_port));
     match python {
         TermPython::Off => env.push((b"WINC_PYTHON".to_vec(), b"0".to_vec())),
         TermPython::Found => {}

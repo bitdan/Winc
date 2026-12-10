@@ -54,6 +54,7 @@ impl App {
             Setting::RestoreWindow => self.config.restore_window != Some(false),
             Setting::OpenFilesInNewWindow => self.config.open_files_in_new_window == Some(true),
             Setting::Animations => self.animations_on(),
+            Setting::ActivityBar => self.activity_bar_on(),
             Setting::SmoothScrolling => self.smooth_scrolling(),
             Setting::CompactFolders => self.config.compact_folders != Some(false),
             Setting::TreeDetails => self.tree_details(),
@@ -99,6 +100,7 @@ impl App {
             Setting::TerminalModule => self.terminal_enabled(),
             Setting::RemoteModule => self.remote_enabled(),
             Setting::LspModule => self.lsp_enabled(),
+            Setting::AgentModule => self.config.agent_enabled == Some(true),
             Setting::RemoteRememberPasswords => self.config.remote_remember_passwords == Some(true),
             Setting::RemoteGitIdentity => self.config.remote_git_identity == Some(true),
             Setting::ExplorerMenu => self.settings.integration.menu,
@@ -200,6 +202,7 @@ impl App {
             Setting::RestoreWindow => self.config.restore_window = Some(on),
             Setting::OpenFilesInNewWindow => self.config.open_files_in_new_window = Some(on),
             Setting::Animations => self.config.ui_animations = Some(on),
+            Setting::ActivityBar => self.config.ui_activity_bar = Some(on),
             Setting::SmoothScrolling => self.config.smooth_scrolling = Some(on),
             Setting::CompactFolders => self.config.compact_folders = Some(on),
             Setting::TreeDetails => self.config.tree_show_details = Some(on),
@@ -253,6 +256,7 @@ impl App {
             Setting::TerminalModule => self.config.terminal_enabled = Some(on),
             Setting::RemoteModule => self.config.remote_enabled = Some(on),
             Setting::LspModule => self.config.lsp_enabled = Some(on),
+            Setting::AgentModule => self.config.agent_enabled = Some(on),
             Setting::RemoteGitIdentity => self.config.remote_git_identity = Some(on),
             Setting::RemoteRememberPasswords => {
                 self.config.remote_remember_passwords = Some(on);
@@ -363,8 +367,14 @@ impl App {
         if setting == Setting::LspModule {
             self.lsp_module_changed();
         }
+        if setting == Setting::AgentModule {
+            self.sync_agent();
+        }
         if setting == Setting::SystemTitleBar {
             self.sync_title_bar();
+            self.relayout();
+        }
+        if setting == Setting::ActivityBar {
             self.relayout();
         }
         // 关闭终端模块时辅助进程和里面的 shell 一起结束；开着时等用户按 ⌃` 再启动。

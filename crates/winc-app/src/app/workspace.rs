@@ -9,6 +9,7 @@
 
 use super::*;
 
+pub(super) mod activity;
 pub(super) mod background_save;
 pub(super) mod compare;
 mod copy_prompt;

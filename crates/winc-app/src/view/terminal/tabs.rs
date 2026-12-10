@@ -73,6 +73,7 @@ pub(super) fn aux_label(tab: AuxTab) -> &'static str {
         AuxTab::Outline => winc_i18n::t!("workspace-outline-title"),
         AuxTab::Result(None) => winc_i18n::t!("workspace-search-dock-tab"),
         AuxTab::Result(Some(kind)) => kind.title(),
+        AuxTab::Agent => winc_i18n::t!("agent-chat-tab"),
     }
 }
 

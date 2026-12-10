@@ -126,6 +126,7 @@ impl Setting {
             | Setting::RestoreWindow
             | Setting::OpenFilesInNewWindow
             | Setting::Animations
+            | Setting::ActivityBar
             | Setting::SmoothScrolling
             | Setting::RemoteImages
             | Setting::MarkdownFitTables
@@ -165,6 +166,7 @@ impl Setting {
             | Setting::TerminalModule
             | Setting::RemoteModule
             | Setting::LspModule
+            | Setting::AgentModule
             | Setting::RemoteRememberPasswords
             | Setting::RemoteGitIdentity
             | Setting::TerminalCursorBlinking

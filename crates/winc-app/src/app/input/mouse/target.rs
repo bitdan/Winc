@@ -559,6 +559,9 @@ impl App {
         if self.outline_divider().contains(x, y) {
             return Target::OutlineDivider;
         }
+        if self.on_agent_button(x, y) {
+            return Target::Panel(Hover::None);
+        }
         if let Some(hover) = self.panel_hover_at(x, y) {
             return Target::Panel(hover);
         }
@@ -694,6 +697,10 @@ impl App {
         if let Some(part) = self.docked_part_at(x, y) {
             return (self.list_scrollbar_at(Scrollbar::SearchResults, x, y))
                 .unwrap_or(Target::SearchDock(part));
+        }
+        // 辅助栏的 Agent 聊天（标签栏以下）：交给 `click_panel`。
+        if self.agent_chat_shown() && self.agent.chat.area.contains(x, y) {
+            return Target::Panel(Hover::None);
         }
         if self.terminal_contains(x, y) {
             if self

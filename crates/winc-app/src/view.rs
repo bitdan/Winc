@@ -25,6 +25,7 @@ use crate::keymap::{self, Action};
 use crate::layout::{drawn_scroll, drawn_scroll_line, scrollbar_thumb};
 use crate::theme::*;
 
+pub(crate) mod agent_chat;
 mod alert;
 mod controls;
 mod dialog;
@@ -203,6 +204,8 @@ pub fn draw(app: &mut App, frame: &mut Frame<'_>) {
     draw_sidebar_button(app, frame);
     draw_window_controls(app, frame);
     draw_status(app, frame);
+    // 竖向图标栏底部的面板开关：命中追加在状态栏的后面。
+    workspace::activity::draw_activity_tools(app, frame);
     draw_island_corners(app, frame, !covered && !git_full, !git_full);
     draw_file_drop(app, frame);
     draw_tree_overflow_closing(app, frame);

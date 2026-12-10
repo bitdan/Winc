@@ -3,5 +3,6 @@
 
 use super::*;
 
+pub(super) mod activity;
 pub(super) mod panel;
 pub(super) mod sidebar;

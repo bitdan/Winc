@@ -3,6 +3,7 @@
 //! 服务器进程由各窗口共用，见 `hub`。
 
 mod actions;
+mod agent;
 pub(crate) mod card;
 mod commands;
 mod completion;

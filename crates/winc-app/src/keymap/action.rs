@@ -268,6 +268,12 @@ pub enum Action {
     CompareWithClipboard,
     /// 把当前文档与磁盘上已保存的版本比较。
     CompareWithSaved,
+    /// 把当前文件（有选区时连同选中的行）发给连上本窗口的 Agent（见 `crate::app::agent`）。
+    SendToAgent,
+    /// 打开右侧辅助栏的 Agent 聊天（Claude Code、Codex），见 `crate::app::agent::chat`。
+    AgentChat,
+    /// 打断 Agent 正在进行的回答。
+    StopAgent,
 
     Find,
     Replace,

@@ -1121,6 +1121,10 @@ impl App {
     /// 「提交」一段出现、消失途中按比例变窄，消失途中也还在。
     pub(crate) fn sidebar_tabs(&self) -> Vec<(Rect, crate::layout::SidebarView)> {
         use crate::layout::SidebarView;
+        // 开着竖向图标栏时切换按钮竖排在那里（见 `crate::app::workspace::activity`）。
+        if let Some(tabs) = self.activity_tabs() {
+            return tabs;
+        }
         let mut views = self.sidebar_views();
         if !views.contains(&SidebarView::Commit) && self.view_tab_share(SidebarView::Commit) > 0.0 {
             views.push(SidebarView::Commit);

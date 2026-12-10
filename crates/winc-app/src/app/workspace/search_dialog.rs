@@ -542,6 +542,9 @@ impl App {
         if self.aux_tab_dock(crate::app::AuxTab::Outline) == dock {
             self.panels.outline.in_panel = false;
         }
+        if self.aux_tab_dock(crate::app::AuxTab::Agent) == dock {
+            self.agent.chat.in_panel = false;
+        }
         self.reveal_aux_panel(dock);
         self.search_dialog.in_panel = true;
         self.set_focus(Focus::SearchDock);

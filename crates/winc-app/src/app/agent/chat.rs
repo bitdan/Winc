@@ -1,0 +1,710 @@
+//! 右侧辅助栏的「Agent」聊天：Claude Code 和 Codex 用同一个界面（协议见 `winc_agent::chat`）。
+//!
+//! 这里是界面的状态和动作，绘制在 `crate::view::agent_chat`：
+//!
+//! - 顶上一行切换 Agent（换了就开新的对话）、新对话、在编辑器中打开整段对话、停止回答；
+//! - 中间是对话，回答边到边追加；滚到最底下时跟着新内容走；
+//! - 审批卡片（运行命令、改文件、用别的工具）在输入框上面，点「允许」或「拒绝」；
+//! - 底下是多行输入框：`Enter` 发送，`Shift+Enter` 换行。编辑区的当前标签有选中的代码时随问题一起
+//!   发出（输入框上方写着带了哪一段），当前标签是图片时附上图片。
+//!
+//! 第一次提问时才启动 Agent 的进程，跟着设置 `agent.enabled`：关掉时停下。
+
+use std::collections::VecDeque;
+use std::path::PathBuf;
+
+use cpui_render::Rect;
+use winc_agent::chat::{Approval, ApprovalKind, Backend, Chat, Event, FileChange, Input};
+use winc_i18n::t;
+
+use crate::app::lifecycle::notice::NoticeKind;
+use crate::app::{App, Focus, UserEvent};
+use crate::field::TextField;
+
+/// 随提问带上的选中代码最多这么多字符。
+const CONTEXT_LIMIT: usize = 20_000;
+
+/// 命令行最多显示这么多字符。
+const COMMAND_LIMIT: usize = 160;
+
+/// 对话里的一段。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Entry {
+    /// 哪一种。
+    pub kind: EntryKind,
+    /// 文字。Agent 的回答里可以有 ```` ``` ```` 围起来的代码。
+    pub text: String,
+    /// 改过几次：绘制时据此判断折好的行还能不能用。
+    pub revision: u64,
+}
+
+/// 对话里一段的种类。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EntryKind {
+    /// 用户的提问。
+    User,
+    /// Agent 的回答。
+    Agent,
+    /// 过程：运行的命令、用的工具、审批的结果。
+    Note,
+    /// 差异或命令的输出，等宽字体。
+    Code,
+    /// 出错。
+    Error,
+}
+
+/// 聊天面板上能点的地方。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ChatHit {
+    /// 切换到这个 Agent。
+    Backend(Backend),
+    /// 新对话。
+    New,
+    /// 在编辑器里打开整段对话。
+    Export,
+    /// 停止回答。
+    Stop,
+    /// 允许最前面的审批。
+    Allow,
+    /// 拒绝最前面的审批。
+    Deny,
+}
+
+/// 聊天面板的状态。
+#[derive(Debug)]
+pub(crate) struct ChatState {
+    /// 选中的 Agent。
+    pub backend: Backend,
+    /// 运行中的会话；还没提问或已退出时为 `None`。
+    chat: Option<Chat>,
+    /// 辅助栏里有这个标签。
+    pub open: bool,
+    /// 标签正在显示。
+    pub in_panel: bool,
+    /// 在右侧（否则在下方）的辅助栏。
+    pub right: bool,
+    /// 输入框。
+    pub input: TextField,
+    /// 对话。
+    pub entries: Vec<Entry>,
+    /// 对话的滚动量（距顶部的逻辑像素）。
+    pub scroll: f32,
+    /// 跟着最新的内容：对话滚到底部时为真。
+    pub follow: bool,
+    /// 等待答复的审批，最前面的显示在卡片上。
+    pub approvals: VecDeque<Approval>,
+    /// Agent 用的模型；会话建立后才知道。
+    pub model: Option<String>,
+    /// 上一帧画出的可点的地方。
+    pub hits: Vec<(Rect, ChatHit)>,
+    /// 上一帧的对话区域（滚轮用）。
+    pub transcript: Rect,
+    /// 上一帧整个面板的区域。
+    pub area: Rect,
+    /// 上一帧图标栏里 Agent 按钮的位置；没画时为 `None`。
+    pub button: Option<Rect>,
+    /// 折好的行的缓存，归绘制代码管。
+    pub layout: crate::view::agent_chat::LayoutCache,
+    next_revision: u64,
+}
+
+impl Default for ChatState {
+    fn default() -> Self {
+        Self {
+            backend: Backend::Claude,
+            chat: None,
+            open: false,
+            in_panel: false,
+            right: true,
+            input: TextField::default(),
+            entries: Vec::new(),
+            scroll: 0.0,
+            follow: true,
+            approvals: VecDeque::new(),
+            model: None,
+            hits: Vec::new(),
+            transcript: Rect::new(0.0, 0.0, 0.0, 0.0),
+            area: Rect::new(0.0, 0.0, 0.0, 0.0),
+            button: None,
+            layout: Default::default(),
+            next_revision: 0,
+        }
+    }
+}
+
+impl ChatState {
+    /// 是否正在回答。
+    pub(crate) fn busy(&self) -> bool {
+        self.chat.as_ref().is_some_and(Chat::busy)
+    }
+
+    /// 在对话末尾加一段。
+    fn push(&mut self, kind: EntryKind, text: impl Into<String>) {
+        self.next_revision += 1;
+        self.entries.push(Entry {
+            kind,
+            text: text.into(),
+            revision: self.next_revision,
+        });
+    }
+
+    /// 接在 Agent 的回答后面；最后一段不是回答时另起一段。
+    fn append_answer(&mut self, text: &str) {
+        self.next_revision += 1;
+        match self.entries.last_mut() {
+            Some(last) if last.kind == EntryKind::Agent => {
+                last.text.push_str(text);
+                last.revision = self.next_revision;
+            }
+            _ => self.push(EntryKind::Agent, text),
+        }
+    }
+
+    /// 结束当前会话（换 Agent、新对话、设置关掉）。
+    fn stop(&mut self) {
+        self.chat = None;
+        self.approvals.clear();
+        self.model = None;
+    }
+}
+
+impl App {
+    /// 「Agent：聊天」：显示聊天标签，焦点放进输入框。
+    pub(in crate::app) fn open_agent_chat(&mut self) {
+        if !self.agent_wanted() {
+            self.flash(t!("agent-chat-disabled"));
+            return;
+        }
+        self.agent.chat.open = true;
+        self.show_aux_tab(crate::app::AuxTab::Agent);
+    }
+
+    /// 显示聊天标签（由 `App::show_aux_tab` 调用）。
+    pub(in crate::app) fn show_agent_chat_tab(&mut self) {
+        let tab = crate::app::AuxTab::Agent;
+        let dock = self.aux_tab_dock(tab);
+        self.hide_aux_tab(dock);
+        self.agent.chat.open = true;
+        self.agent.chat.in_panel = true;
+        self.reveal_aux_panel(dock);
+        self.set_focus(Focus::AgentInput);
+        self.relayout();
+        self.request_redraw();
+    }
+
+    /// 关掉聊天标签：会话停下，对话留着，下次打开还在。
+    pub(in crate::app) fn close_agent_chat_tab(&mut self) {
+        let dock = self.aux_tab_dock(crate::app::AuxTab::Agent);
+        let chat = &mut self.agent.chat;
+        chat.open = false;
+        chat.in_panel = false;
+        chat.stop();
+        self.after_aux_tab_closed(dock);
+    }
+
+    /// 聊天标签正在显示。
+    pub(crate) fn agent_chat_shown(&self) -> bool {
+        let chat = &self.agent.chat;
+        chat.open
+            && chat.in_panel
+            && self
+                .terminal
+                .dock_visible(self.aux_tab_dock(crate::app::AuxTab::Agent))
+    }
+
+    /// 图标栏的 Agent 按钮：没显示时打开聊天，显示着时收起它所在的面板（对话和会话都留着）。
+    fn toggle_agent_chat(&mut self) {
+        if self.agent_chat_shown() {
+            let dock = self.aux_tab_dock(crate::app::AuxTab::Agent);
+            self.set_dock_open(dock, false);
+            if self.focus == Focus::AgentInput {
+                self.set_focus(Focus::Editor);
+            }
+            self.relayout();
+            self.request_redraw();
+        } else {
+            self.open_agent_chat();
+        }
+    }
+
+    /// 图标栏里 Agent 按钮所在的位置：(`x`, `y`) 在按钮上。
+    pub(in crate::app) fn on_agent_button(&self, x: f32, y: f32) -> bool {
+        self.agent.chat.button.is_some_and(|r| r.contains(x, y))
+    }
+
+    /// 「Agent：停止回答」。
+    pub(in crate::app) fn stop_agent(&mut self) {
+        match &self.agent.chat.chat {
+            Some(chat) if chat.busy() => chat.interrupt(),
+            _ => self.flash(t!("agent-chat-not-busy")),
+        }
+    }
+
+    /// 选中的 Agent 换成 `backend`：正在进行的对话结束，另起一段。
+    fn switch_agent(&mut self, backend: Backend) {
+        let chat = &mut self.agent.chat;
+        if chat.backend == backend {
+            return;
+        }
+        chat.backend = backend;
+        if chat.chat.is_some() || !chat.entries.is_empty() {
+            chat.stop();
+            chat.push(
+                EntryKind::Note,
+                t!("agent-chat-switched", agent = backend.name()),
+            );
+        }
+        self.request_redraw();
+    }
+
+    /// 新对话：停下会话，清空对话。
+    fn new_agent_chat(&mut self) {
+        let chat = &mut self.agent.chat;
+        chat.stop();
+        chat.entries.clear();
+        chat.scroll = 0.0;
+        chat.follow = true;
+        self.request_redraw();
+    }
+
+    /// 在编辑器里打开整段对话（只读的 Markdown），可以选中、复制、搜索。
+    fn export_agent_chat(&mut self) {
+        let chat = &self.agent.chat;
+        let mut text = String::new();
+        for entry in &chat.entries {
+            let block = match entry.kind {
+                EntryKind::User => format!("## {}\n\n{}\n\n", t!("agent-chat-you"), entry.text),
+                EntryKind::Agent => format!("## {}\n\n{}\n\n", chat.backend.name(), entry.text),
+                EntryKind::Note | EntryKind::Error => format!("> {}\n\n", entry.text),
+                EntryKind::Code => format!("```\n{}\n```\n\n", entry.text),
+            };
+            text.push_str(&block);
+        }
+        let title = t!("agent-chat-export-title");
+        let index = self.editor.show_output(title, &text);
+        self.editor.documents[index].set_language("chat.md");
+        self.set_focus(Focus::Editor);
+        self.relayout();
+        self.request_redraw();
+    }
+
+    /// 点了面板上的 `hit`。
+    pub(in crate::app) fn press_agent_chat(&mut self, hit: ChatHit) {
+        match hit {
+            ChatHit::Backend(backend) => self.switch_agent(backend),
+            ChatHit::New => self.new_agent_chat(),
+            ChatHit::Export => self.export_agent_chat(),
+            ChatHit::Stop => self.stop_agent(),
+            ChatHit::Allow => self.answer_agent_approval(true),
+            ChatHit::Deny => self.answer_agent_approval(false),
+        }
+        self.request_redraw();
+    }
+
+    /// 输入框里的按键：`Enter` 发送，`Shift+Enter` 换行，`Esc` 回到编辑区。
+    pub(in crate::app) fn on_key_agent_input(
+        &mut self,
+        event: &winit::event::KeyEvent,
+        base: &str,
+        cmd: bool,
+    ) {
+        use winit::keyboard::{Key, NamedKey};
+        let shift = self.pointer.modifiers.shift_key();
+        match &event.logical_key {
+            Key::Named(NamedKey::Enter) if shift => {
+                self.edit_field(|f| f.insert("\n"));
+            }
+            Key::Named(NamedKey::Enter) => self.send_agent_input(),
+            Key::Named(NamedKey::Escape) => {
+                self.ime.field_preedit.clear();
+                if self.editor.active.is_some() {
+                    self.set_focus(Focus::Editor);
+                }
+            }
+            Key::Named(NamedKey::ArrowUp | NamedKey::ArrowDown) if !cmd => {
+                let down = event.logical_key == Key::Named(NamedKey::ArrowDown);
+                self.agent.chat.input.move_vertical(down, shift);
+                self.reset_blink();
+            }
+            _ => self.on_key_field(event, base, cmd),
+        }
+        self.request_redraw();
+    }
+
+    /// 把输入框里的问题发出去，连同选中的代码（或当前的图片）。
+    fn send_agent_input(&mut self) {
+        let text = self.agent.chat.input.text().trim().to_owned();
+        if text.is_empty() {
+            return;
+        }
+        if self.agent.chat.busy() {
+            self.flash(t!("agent-chat-busy"));
+            return;
+        }
+        let (context, image) = self.agent_chat_context();
+        if self.agent.chat.chat.is_none() && !self.start_agent_chat() {
+            return;
+        }
+        let chat = &mut self.agent.chat;
+        chat.input = TextField::default();
+        chat.follow = true;
+        let mut shown = text.clone();
+        if let Some((label, _)) = &context {
+            shown.push_str(&format!("\n\n{label}"));
+        }
+        if let Some(image) = &image {
+            shown.push_str(&format!("\n\n{}", image.display()));
+        }
+        chat.push(EntryKind::User, shown);
+
+        let mut message = text;
+        if let Some((label, code)) = context {
+            message.push_str(&format!("\n\n{label}\n```\n{code}\n```"));
+        }
+        let mut input = vec![Input::Text(message)];
+        input.extend(image.map(Input::Image));
+        if let Some(session) = &chat.chat {
+            session.ask(input);
+        }
+        self.request_redraw();
+    }
+
+    /// 输入框上方要写的「带上了什么」；没有时为 `None`。
+    pub(crate) fn agent_chat_attachment(&self) -> Option<String> {
+        let (context, image) = self.agent_chat_context();
+        context
+            .map(|(label, _)| label)
+            .or_else(|| image.map(|p| t!("agent-chat-image", path = p.display().to_string())))
+    }
+
+    /// 编辑区当前标签带给 Agent 的内容：选中的代码（说明和代码），或当前的图片。
+    fn agent_chat_context(&self) -> (Option<(String, String)>, Option<PathBuf>) {
+        let Some(doc) = self.editor.active() else {
+            return (None, None);
+        };
+        let path = doc.path.clone();
+        if doc.picture.is_some() {
+            return (None, path);
+        }
+        let (Some(path), Some(rope)) = (path, doc.text().rope()) else {
+            return (None, None);
+        };
+        let len = rope.len_chars();
+        let (from, to) = (doc.selection.from().min(len), doc.selection.to().min(len));
+        if from == to {
+            return (None, None);
+        }
+        let code = rope.slice(from..to.min(from + CONTEXT_LIMIT)).to_string();
+        let (first, last) = (rope.char_to_line(from) + 1, rope.char_to_line(to) + 1);
+        let name = self.editor.root().map_or(path.as_path(), |root| {
+            path.strip_prefix(root).unwrap_or(&path)
+        });
+        let label = t!(
+            "agent-chat-context",
+            path = name.display().to_string(),
+            first = first,
+            last = last
+        );
+        (Some((label, code)), None)
+    }
+
+    /// 在打开的目录（没有时在当前目录）启动选中的 Agent；失败时提示，返回是否启动了。
+    fn start_agent_chat(&mut self) -> bool {
+        let Some(proxy) = self.link.proxy.clone() else {
+            return false;
+        };
+        let proxy = std::sync::Mutex::new(proxy);
+        let wake = move || {
+            if let Ok(proxy) = proxy.lock() {
+                let _ = proxy.send_event(UserEvent::Agent);
+            }
+        };
+        let cwd = (self.editor.root().map(std::path::Path::to_path_buf))
+            .or_else(|| std::env::current_dir().ok())
+            .unwrap_or_default();
+        let backend = self.agent.chat.backend;
+        match Chat::start(backend, &cwd, wake) {
+            Ok(chat) => {
+                self.agent.chat.chat = Some(chat);
+                true
+            }
+            Err(e) => {
+                let error = e.to_string();
+                let message = t!(
+                    "agent-chat-start-failed",
+                    agent = backend.name(),
+                    error = error
+                );
+                self.agent.chat.push(EntryKind::Error, message.clone());
+                self.notify(NoticeKind::Error, message);
+                false
+            }
+        }
+    }
+
+    /// 取走 Agent 送来的事件（由 `App::poll_agent` 调用）。
+    pub(in crate::app) fn poll_agent_chat(&mut self) {
+        let mut events = Vec::new();
+        if let Some(chat) = &self.agent.chat.chat {
+            while let Some(event) = chat.try_recv() {
+                events.push(event);
+            }
+        }
+        for event in events {
+            self.agent_chat_event(event);
+        }
+    }
+
+    fn agent_chat_event(&mut self, event: Event) {
+        let chat = &mut self.agent.chat;
+        match event {
+            Event::Ready { model } => chat.model = Some(model).filter(|m| !m.is_empty()),
+            Event::TurnStarted | Event::Command(_) => {}
+            Event::Text(text) => chat.append_answer(&text),
+            // 下一段回答另起：中间可能隔着工具。
+            Event::MessageDone => chat.push(EntryKind::Note, String::new()),
+            Event::CommandDone {
+                command,
+                exit,
+                status,
+            } => {
+                let result = match (status.as_str(), exit) {
+                    ("declined", _) => t!("agent-chat-declined").to_owned(),
+                    (_, Some(code)) => t!("agent-chat-exit-code", code = code),
+                    ("failed", None) => t!("agent-chat-failed").to_owned(),
+                    _ => t!("agent-chat-done").to_owned(),
+                };
+                chat.push(
+                    EntryKind::Note,
+                    format!("$ {} · {result}", short_command(&command)),
+                );
+            }
+            Event::Step { text, ok } => {
+                let text = match ok {
+                    true => text,
+                    false => format!("{text} · {}", t!("agent-chat-failed")),
+                };
+                chat.push(EntryKind::Note, text);
+            }
+            Event::Files(changes) => push_changes(chat, &changes),
+            Event::Approval(approval) => chat.approvals.push_back(approval),
+            Event::TurnDone { status, error } => match (status.as_str(), error) {
+                ("interrupted", _) => chat.push(EntryKind::Note, t!("agent-chat-interrupted")),
+                (_, Some(error)) => chat.push(
+                    EntryKind::Error,
+                    t!("agent-chat-turn-failed", error = error),
+                ),
+                _ => {}
+            },
+            Event::Retrying(error) => {
+                let agent = chat.backend.name();
+                self.flash(t!("agent-chat-retrying", agent = agent, error = error));
+            }
+            Event::Error(error) => {
+                let message = t!(
+                    "agent-chat-error",
+                    agent = chat.backend.name(),
+                    error = error
+                );
+                chat.push(EntryKind::Error, message);
+            }
+            Event::Exited(error) => {
+                let agent = chat.backend.name();
+                chat.stop();
+                let error = error.unwrap_or_default();
+                chat.push(
+                    EntryKind::Note,
+                    t!("agent-chat-exited", agent = agent, error = error),
+                );
+            }
+        }
+        // 只留有内容的说明：「一条回答说完了」时加的空段是分隔。
+        let chat = &mut self.agent.chat;
+        if chat.entries.len() >= 2 {
+            let n = chat.entries.len();
+            let both_empty =
+                chat.entries[n - 2].text.is_empty() && chat.entries[n - 1].text.is_empty();
+            if both_empty {
+                chat.entries.pop();
+            }
+        }
+        self.request_redraw();
+    }
+
+    /// 答复最前面的审批。
+    fn answer_agent_approval(&mut self, accept: bool) {
+        let chat = &mut self.agent.chat;
+        let Some(approval) = chat.approvals.pop_front() else {
+            return;
+        };
+        if let Some(session) = &chat.chat {
+            session.approve(&approval.id, accept);
+        }
+        let (what, result) = (
+            approval_text(&approval.what),
+            if accept {
+                t!("agent-chat-allowed")
+            } else {
+                t!("agent-chat-declined")
+            },
+        );
+        chat.push(EntryKind::Note, format!("{what} · {result}"));
+        if let ApprovalKind::Files { changes, .. } = &approval.what
+            && accept
+        {
+            push_changes(chat, changes);
+        }
+    }
+
+    /// 每帧：设置关掉时停下会话。
+    pub(in crate::app) fn agent_chat_tick(&mut self) {
+        if self.agent.chat.chat.is_some() && !self.agent_wanted() {
+            self.agent.chat.stop();
+        }
+    }
+
+    /// 滚轮在聊天面板上时滚动对话，返回是否处理了。
+    pub(in crate::app) fn agent_chat_wheel(
+        &mut self,
+        (x, y): (f32, f32),
+        delta: winit::event::MouseScrollDelta,
+    ) -> bool {
+        if !self.agent_chat_shown() || !self.agent.chat.area.contains(x, y) {
+            return false;
+        }
+        let dy = match delta {
+            winit::event::MouseScrollDelta::LineDelta(_, lines) => -lines * 3.0 * 20.0,
+            winit::event::MouseScrollDelta::PixelDelta(p) => {
+                let scale = (self.frame.renderer.as_ref()).map_or(1.0, |r| r.scale());
+                -(p.y as f32) / scale
+            }
+        };
+        let chat = &mut self.agent.chat;
+        chat.scroll = (chat.scroll + dy).max(0.0);
+        chat.follow = false;
+        self.request_redraw();
+        true
+    }
+
+    /// 鼠标下的聊天面板按钮。
+    pub(crate) fn agent_chat_hit(&self, x: f32, y: f32) -> Option<ChatHit> {
+        if !self.agent_chat_shown() {
+            return None;
+        }
+        let hits = &self.agent.chat.hits;
+        hits.iter()
+            .find(|(rect, _)| rect.contains(x, y))
+            .map(|&(_, hit)| hit)
+    }
+
+    /// 在聊天面板里按下：按钮、输入框，其余的地方把焦点给输入框。返回是否处理了。
+    pub(in crate::app) fn click_agent_chat(&mut self, x: f32, y: f32) -> bool {
+        if self.agent.chat.button.is_some_and(|r| r.contains(x, y)) {
+            self.toggle_agent_chat();
+            return true;
+        }
+        if !self.agent_chat_shown() || !self.agent.chat.area.contains(x, y) {
+            return false;
+        }
+        if let Some(hit) = self.agent_chat_hit(x, y) {
+            self.press_agent_chat(hit);
+            return true;
+        }
+        self.set_focus(Focus::AgentInput);
+        if self.field_at(x, y) == Some(Focus::AgentInput) {
+            self.click_field(x, y);
+        }
+        self.request_redraw();
+        true
+    }
+}
+
+/// 审批要做的事，一句话。
+pub(crate) fn approval_text(what: &ApprovalKind) -> String {
+    match what {
+        ApprovalKind::Command { command, .. } => {
+            t!("agent-chat-ask-command", command = short_command(command))
+        }
+        ApprovalKind::Files { changes, .. } => {
+            let names: Vec<&str> = changes.iter().map(|c| c.path.as_str()).collect();
+            t!(
+                "agent-chat-ask-files",
+                count = changes.len(),
+                names = names.join("、")
+            )
+        }
+        ApprovalKind::Tool { name, detail } => {
+            let tool = format!("{name} {detail}");
+            t!("agent-chat-ask-tool", tool = tool.trim_end())
+        }
+    }
+}
+
+/// 改动的文件和差异写进对话。
+fn push_changes(chat: &mut ChatState, changes: &[FileChange]) {
+    for change in changes {
+        let line = t!(
+            "agent-chat-file",
+            path = change.path.as_str(),
+            kind = change.kind.as_str()
+        );
+        chat.push(EntryKind::Note, line);
+        if !change.diff.is_empty() {
+            chat.push(EntryKind::Code, change.diff.trim_end());
+        }
+    }
+}
+
+/// 去掉 Agent 套在命令外面的 shell（`"…\\pwsh.exe" -Command "…"`、`bash -lc '…'`），截短，换行
+/// 换成空格，只留真正要跑的命令。
+pub(crate) fn short_command(command: &str) -> String {
+    let inner = [" -Command ", " -lc ", " -c "]
+        .iter()
+        .find_map(|flag| command.split_once(flag).map(|(_, rest)| rest))
+        .map_or(command, |rest| {
+            let rest = rest.trim();
+            let quoted = rest.len() >= 2
+                && (rest.starts_with('"') && rest.ends_with('"')
+                    || rest.starts_with('\'') && rest.ends_with('\''));
+            if quoted {
+                &rest[1..rest.len() - 1]
+            } else {
+                rest
+            }
+        });
+    let flat = inner.split_whitespace().collect::<Vec<_>>().join(" ");
+    match flat.char_indices().nth(COMMAND_LIMIT) {
+        Some((cut, _)) => format!("{}…", &flat[..cut]),
+        None => flat,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_shell_wrapper_is_dropped() {
+        let pwsh = r#""C:\\Users\\a\\pwsh.exe" -Command "rtk rg -n 'enum CommitGroup' crates""#;
+        assert_eq!(short_command(pwsh), "rtk rg -n 'enum CommitGroup' crates");
+        assert_eq!(short_command("bash -lc 'cargo test'"), "cargo test");
+        assert_eq!(
+            short_command("cargo   build\n--release"),
+            "cargo build --release"
+        );
+        assert!(short_command(&"x".repeat(500)).ends_with('…'));
+    }
+
+    #[test]
+    fn answers_stream_into_one_entry_until_a_break() {
+        let mut chat = ChatState::default();
+        chat.append_answer("Hel");
+        chat.append_answer("lo");
+        assert_eq!(chat.entries.len(), 1);
+        assert_eq!(chat.entries[0].text, "Hello");
+        chat.push(EntryKind::Note, "$ ls");
+        chat.append_answer("next");
+        assert_eq!(chat.entries.len(), 3);
+        assert!(chat.entries[2].revision > chat.entries[0].revision);
+    }
+}

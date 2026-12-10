@@ -151,7 +151,7 @@ impl SettingsPage {
             SettingsPage::Appearance => {
                 // 平滑滚动只在 macOS 上列出：其他平台上滚轮原本就一格一格立即滚动。系统标题栏只在
                 // 其他平台列出：macOS 上标题栏总是和内容融为一体。
-                let mut interface = vec![S::Zoom, S::StatusBar, S::Animations];
+                let mut interface = vec![S::Zoom, S::StatusBar, S::ActivityBar, S::Animations];
                 if cfg!(target_os = "macos") {
                     interface.push(S::SmoothScrolling);
                 } else {
@@ -470,6 +470,7 @@ impl SettingsPage {
                 S::TerminalModule,
                 S::RemoteModule,
                 S::LspModule,
+                S::AgentModule,
             ])],
             SettingsPage::Format => {
                 let tools = |ids: &[&'static str], make: fn(&'static str) -> Setting, add| {
@@ -570,9 +571,12 @@ impl Setting {
             S::Theme | S::LightTheme | S::DarkTheme | S::UiFont | S::UiSize | S::FontWeight => {
                 SettingsPage::Appearance
             }
-            S::Zoom | S::StatusBar | S::Animations | S::SmoothScrolling | S::SystemTitleBar => {
-                SettingsPage::Appearance
-            }
+            S::Zoom
+            | S::StatusBar
+            | S::ActivityBar
+            | S::Animations
+            | S::SmoothScrolling
+            | S::SystemTitleBar => SettingsPage::Appearance,
             S::BackgroundImage
             | S::BackgroundFit
             | S::BackgroundOpacity
@@ -691,7 +695,7 @@ impl Setting {
             | S::AddAiHeader => SettingsPage::Ai,
             S::ExplorerMenu | S::FileAssociations => SettingsPage::General,
             S::ExportSettings | S::ImportSettings => SettingsPage::General,
-            S::GitModule | S::TerminalModule | S::RemoteModule | S::LspModule => {
+            S::GitModule | S::TerminalModule | S::RemoteModule | S::LspModule | S::AgentModule => {
                 SettingsPage::Modules
             }
             S::RemoteRememberPasswords | S::RemoteGitIdentity => SettingsPage::Remote,

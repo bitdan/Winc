@@ -4,6 +4,7 @@
 //! `view/` 读取这些状态绘制一帧。事件从 `winit` 的事件循环进入，经 `keyboard`、`mouse` 转成
 //! [`Action`](crate::keymap::Action)，或直接修改状态。
 
+pub(crate) mod agent;
 pub(crate) mod animation;
 pub(crate) mod diff;
 pub(crate) mod editor;
@@ -383,6 +384,8 @@ pub enum UserEvent {
     GitLog,
     /// 终端的辅助进程发来了消息。
     Terminal,
+    /// Agent（Claude Code）发来了要界面处理的请求（见 [`agent`]）。
+    Agent,
     /// 确认框中确认关闭参数所指的终端（其中仍有程序在运行）：为真时关掉它所在的整个标签。
     TerminalClose(u16, bool),
     /// 确认框中确认重新启动参数所指的终端标签（伪终端已断开，其中的程序可能仍在运行）。
@@ -506,6 +509,8 @@ pub enum Focus {
     SettingsSearch,
     /// 侧栏提交视图的提交信息输入框。
     CommitMessage,
+    /// Agent 聊天的输入框。
+    AgentInput,
     /// 侧栏提交视图的改动列表。
     CommitList,
     /// 文件视图底部大纲的符号列表。
@@ -942,6 +947,8 @@ pub struct App {
     pub git: git::GitState,
     /// 远程模块：正在进行的连接。
     pub remote: remote::RemoteState,
+    /// Agent 接入：本窗口的 IDE 协议服务和等待审查的差异（见 [`agent`]）。
+    pub(crate) agent: agent::AgentState,
 
     // 右键菜单、关闭和退出
     /// 删除文件使用的函数：正常运行时移到废纸篓，测试中替换为直接删除，避免写入用户的废纸篓。

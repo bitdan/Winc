@@ -200,6 +200,9 @@ impl App {
             }
             return;
         }
+        if !self.covered_by_overlay(x, y) && self.agent_chat_wheel((x, y), delta) {
+            return;
+        }
         let wheel = move |app: &mut App| {
             if !app.wheel_zoom(delta, fresh) {
                 app.scroll_by_wheel(delta, true);

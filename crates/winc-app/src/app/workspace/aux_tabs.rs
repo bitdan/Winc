@@ -37,6 +37,8 @@ pub(crate) enum AuxTab {
     Outline,
     /// 结果标签，见 [`ResultTab`]。
     Result(ResultTab),
+    /// Agent 聊天，见 `crate::app::agent::chat`。
+    Agent,
 }
 
 impl App {
@@ -59,6 +61,7 @@ impl App {
         match tab {
             AuxTab::Outline => self.config.outline_position == Some(OutlinePosition::Right),
             AuxTab::Result(tab) => self.result_tab_right(tab),
+            AuxTab::Agent => self.agent.chat.right,
         }
     }
 
@@ -75,7 +78,8 @@ impl App {
     pub(crate) fn aux_tabs_in(&self, dock: Dock) -> Vec<AuxTab> {
         let outline = self.outline_docked().then_some(AuxTab::Outline);
         let results = self.result_tabs().into_iter().map(AuxTab::Result);
-        (outline.into_iter().chain(results))
+        let agent = self.agent.chat.open.then_some(AuxTab::Agent);
+        (outline.into_iter().chain(results).chain(agent))
             .filter(|&tab| self.aux_tab_dock(tab) == dock)
             .collect()
     }
@@ -98,7 +102,9 @@ impl App {
     pub(crate) fn shown_aux_tab_in(&self, dock: Dock) -> Option<AuxTab> {
         let outline = AuxTab::Outline;
         let result = AuxTab::Result(self.search_dialog.pinned);
-        if self.outline_tab_shown() && self.aux_tab_dock(outline) == dock {
+        if self.agent_chat_shown() && self.aux_tab_dock(AuxTab::Agent) == dock {
+            Some(AuxTab::Agent)
+        } else if self.outline_tab_shown() && self.aux_tab_dock(outline) == dock {
             Some(outline)
         } else if self.docked_search_shown() && self.aux_tab_dock(result) == dock {
             Some(result)
@@ -124,6 +130,7 @@ impl App {
         match self.shown_aux_tab_in(dock) {
             Some(AuxTab::Outline) => self.panels.outline.in_panel = false,
             Some(AuxTab::Result(_)) => self.search_dialog.in_panel = false,
+            Some(AuxTab::Agent) => self.agent.chat.in_panel = false,
             None => {}
         }
     }
@@ -166,8 +173,12 @@ impl App {
                 if self.aux_tab_dock(AuxTab::Outline) == self.aux_tab_dock(tab) {
                     self.panels.outline.in_panel = false;
                 }
+                if self.aux_tab_dock(AuxTab::Agent) == self.aux_tab_dock(tab) {
+                    self.agent.chat.in_panel = false;
+                }
                 self.show_result_tab(result);
             }
+            AuxTab::Agent => self.show_agent_chat_tab(),
         }
     }
 
@@ -176,6 +187,7 @@ impl App {
         match tab {
             AuxTab::Outline => self.set_outline_position(OutlinePosition::Sidebar),
             AuxTab::Result(tab) => self.close_result_tab(tab),
+            AuxTab::Agent => self.close_agent_chat_tab(),
         }
     }
 
@@ -230,6 +242,7 @@ impl App {
                 sides.retain(|(t, _)| *t != result);
                 sides.push((result, right));
             }
+            AuxTab::Agent => self.agent.chat.right = right,
         }
         if shown {
             self.show_aux_tab(tab);
@@ -260,6 +273,7 @@ impl App {
         // 焦点所在的辅助标签已不再显示时交还编辑区。
         let left = match self.focus {
             Focus::Outline => self.outline_docked() && !self.outline_tab_shown(),
+            Focus::AgentInput => !self.agent_chat_shown(),
             _ => self.focus_in_docked_search() && !self.docked_search_shown(),
         };
         if left {

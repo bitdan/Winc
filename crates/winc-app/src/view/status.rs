@@ -445,7 +445,8 @@ pub(super) fn draw_status(app: &mut App, frame: &mut Frame<'_>) {
     let enabled = app.terminal_enabled();
     let share = app.motion.module_fx.terminal.share(enabled);
     let opacity = app.motion.module_fx.terminal.opacity(enabled);
-    if share > 0.0 {
+    // 开着竖向图标栏时这个开关在图标栏底部（`view::workspace::activity`）。
+    if share > 0.0 && !app.activity_tools_shown() {
         let item = StatusItem::Terminal;
         let (pill, center) = icon_slot(bar, &mut right, BOX_INK, share);
         let open = app.terminal.primary.open;
@@ -1041,7 +1042,8 @@ fn draw_git_panel_toggle(
     let p = &*app.palette;
     let enabled = app.git_panel_button();
     let share = app.motion.module_fx.git_panel.share(enabled);
-    if share <= 0.0 {
+    // 开着竖向图标栏时这个开关在图标栏底部（`view::workspace::activity`）。
+    if share <= 0.0 || app.activity_tools_shown() {
         return;
     }
     let opacity = app.motion.module_fx.git_panel.opacity(enabled);

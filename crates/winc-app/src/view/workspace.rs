@@ -2,6 +2,7 @@
 
 use super::*;
 
+pub(super) mod activity;
 mod no_folder;
 pub(super) mod outline;
 pub(super) mod panel;

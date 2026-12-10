@@ -179,6 +179,9 @@ fn draw_panel(app: &mut App, frame: &mut Frame<'_>) {
     if app.outline_tab_shown() {
         workspace::outline::draw_outline(app, frame);
     }
+    if app.agent_chat_shown() {
+        super::agent_chat::draw_agent_chat(app, frame);
+    }
     // 分栏之间的分隔线，悬停或拖动时加深。
     let active = app.active_terminal_group_split();
     for (i, line) in app.terminal_group_dividers().into_iter().enumerate() {

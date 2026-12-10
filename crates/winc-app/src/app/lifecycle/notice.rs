@@ -53,6 +53,8 @@ pub enum NoticeAction {
     ShowSetting(Setting),
     /// 「新建终端」：用于只对新终端生效的设置。
     NewTerminal,
+    /// 「接受」：接受 Agent 在这个差异标签里提议的修改（见 `crate::app::agent`）。
+    AgentAccept(DocumentId),
 }
 
 /// 提示的种类，决定提示条左侧的图标和颜色。
@@ -98,6 +100,7 @@ impl NoticeAction {
             NoticeAction::OpenProject(_) => t!("workspace-notice-open-project"),
             NoticeAction::TrustGitRepository(_) => t!("workspace-notice-trust-repository"),
             NoticeAction::NewTerminal => t!("cmd-new-terminal"),
+            NoticeAction::AgentAccept(_) => t!("agent-diff-accept"),
         }
     }
 }
@@ -349,6 +352,7 @@ impl App {
             NoticeAction::VimKey(c) => self.show_setting(Setting::VimKey(c)),
             NoticeAction::ShowSetting(setting) => self.show_setting(setting),
             NoticeAction::NewTerminal => self.new_terminal_tab(),
+            NoticeAction::AgentAccept(id) => self.agent_accept(id),
         }
         self.request_redraw();
     }

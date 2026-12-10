@@ -444,6 +444,8 @@ impl App {
             status_height,
             self.left_controls_end(),
         );
+        // 竖向图标栏：从侧栏左边划出一条，之后的排布按划过的侧栏进行。
+        self.apply_activity_bar();
         // 缩略图的行高取整到物理像素，行与行之间不出现半个像素的接缝；至少两个物理像素，微缩
         // 字形才有笔画可见。
         self.layout.minimap_row_height = (MINIMAP_ROW * scale).floor().max(2.0) / scale;
@@ -908,6 +910,8 @@ impl App {
         // 切换标签的路径很多，个别没经过 `activate_tab` 的也在绘制之前开始读（见
         // `Document::pending`）。
         self.load_active_in_background();
+        // Agent 接入：推送选区变化、发现被关掉的差异标签。
+        self.agent_tick();
         // 当前标签在读：先不画，屏幕上留着上一帧，读好了或到时再画（见 `App::holding_frame`）。
         if self.holding_frame(Instant::now()).is_some() {
             self.disk.loads.held = true;

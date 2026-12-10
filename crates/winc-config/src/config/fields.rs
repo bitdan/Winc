@@ -126,6 +126,7 @@ pub(super) const SECTIONS: &[(&str, &[Field])] = &[
     ("format", FORMAT),
     ("files", FILES),
     ("lsp", LSP),
+    ("agent", AGENT),
 ];
 
 /// 顶层的单值设置，写在各节之后。
@@ -170,6 +171,7 @@ pub(super) const TOP_LEVEL: &[Field] = &[
 const UI: &[Field] = &[
     string_field!("font", ui_font),
     bool_field!("animations", ui_animations),
+    bool_field!("activityBar", ui_activity_bar),
     bool_field!("expandLongNames", ui_expand_long_names),
     Field {
         key: "size",
@@ -1068,6 +1070,9 @@ pub(super) const FORMAT: &[Field] = &[
         write: |config| commands_json(&config.fix_commands),
     },
 ];
+
+/// `agent` 一节。
+const AGENT: &[Field] = &[bool_field!("enabled", agent_enabled)];
 
 /// 语言服务器的用户配置，命令按语言标识保存。
 const LSP: &[Field] = &[

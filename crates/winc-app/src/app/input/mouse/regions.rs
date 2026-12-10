@@ -13,7 +13,13 @@ impl App {
         }
 
         let spilled = self.in_commit_overflow(x, y) || self.in_result_overflow(x, y);
-        if sidebar.right() <= 0.0 || !(sidebar.contains(x, y) || spilled) {
+        // 竖向图标栏在侧栏卡片左边：它上面的视图切换也在这里处理；底部的终端、Git 面板开关
+        // 记在状态栏的命中里，交给后面处理。
+        let on_bar = self
+            .activity_bar_rect()
+            .is_some_and(|bar| bar.contains(x, y))
+            && hit(&self.sidebar_tabs(), x, y).is_some();
+        if sidebar.right() <= 0.0 || !(sidebar.contains(x, y) || spilled || on_bar) {
             return None;
         }
 
@@ -343,6 +349,9 @@ impl App {
 
     /// 是否已处理对侧栏顶部切换按钮、搜索面板或大纲（含编辑区右侧的大纲）的点击。
     pub(super) fn click_panel(&mut self, x: f32, y: f32) -> bool {
+        if self.click_agent_chat(x, y) {
+            return true;
+        }
         let sidebar = self.layout.sidebar;
         if self.outline_tab_shown() && self.layout.outline.contains(x, y) {
             self.click_outline(x, y);
@@ -350,7 +359,13 @@ impl App {
         }
 
         let spilled = self.in_commit_overflow(x, y) || self.in_result_overflow(x, y);
-        if sidebar.right() <= 0.0 || !(sidebar.contains(x, y) || spilled) {
+        // 竖向图标栏在侧栏卡片左边：它上面的视图切换也在这里处理；底部的终端、Git 面板开关
+        // 记在状态栏的命中里，交给后面处理。
+        let on_bar = self
+            .activity_bar_rect()
+            .is_some_and(|bar| bar.contains(x, y))
+            && hit(&self.sidebar_tabs(), x, y).is_some();
+        if sidebar.right() <= 0.0 || !(sidebar.contains(x, y) || spilled || on_bar) {
             return false;
         }
 
@@ -469,6 +484,11 @@ impl App {
                 Focus::CommitMessage,
                 self.commit_shown() && self.commit_compose_shown(),
                 &self.git.commit.message,
+            ),
+            (
+                Focus::AgentInput,
+                self.agent_chat_shown(),
+                &self.agent.chat.input,
             ),
         ];
 
