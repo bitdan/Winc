@@ -53,13 +53,18 @@ fn blocks_are_recognised() {
     assert!(matches!(&found[4], Block::Item { marker, .. } if marker == "2."));
     assert_eq!(found[5], Block::Quote("引用".into()));
     assert_eq!(found[6], Block::Rule);
-    assert_eq!(found[7], Block::Table("| a | b |".into()));
-    assert_eq!(found[8], Block::Table("| 1 | 2 |".into()));
     assert_eq!(
-        found[9],
+        found[7],
+        Block::Table {
+            rows: vec![vec!["a".into(), "b".into()], vec!["1".into(), "2".into()]],
+            header: true,
+        }
+    );
+    assert_eq!(
+        found[8],
         Block::Code("rust".into(), vec!["fn main() {}".into()])
     );
-    assert_eq!(found[10], Block::Para("结尾".into()));
+    assert_eq!(found[9], Block::Para("结尾".into()));
 }
 
 #[test]
@@ -101,4 +106,48 @@ fn diffs_color_added_and_deleted_lines() {
         styles,
         vec![Style::Token(TokenKind::Text), Style::Deleted, Style::Added]
     );
+}
+
+#[test]
+fn table_cells_split_on_pipes_but_not_escaped_ones() {
+    assert_eq!(
+        table_cells("| a | `x \\| y` |  |"),
+        vec!["a", "`x | y`", ""]
+    );
+    assert_eq!(table_cells("a|b"), vec!["a", "b"]);
+}
+
+#[test]
+fn wide_columns_share_what_narrow_ones_leave() {
+    // 放得下：按字宽加留白。
+    assert_eq!(column_widths(&[10.0, 20.0], 200.0), vec![26.0, 36.0]);
+    // 放不下：窄的一列照旧，两列宽的平分剩下的。
+    let w = column_widths(&[10.0, 300.0, 300.0], 226.0);
+    assert_eq!(w, vec![26.0, 100.0, 100.0]);
+}
+
+#[test]
+fn a_long_cell_wraps_and_the_row_grows() {
+    let text = "| 提交 | 内容 |\n|---|---|\n| abc | hello world again and again |";
+    let rows = layout(text, 120.0, SIZES, &mut measure);
+    let table: Vec<_> = (rows.iter())
+        .filter(|r| matches!(r.kind, RowKind::Table { .. }))
+        .collect();
+    assert!(matches!(
+        table[0].kind,
+        RowKind::Table {
+            header: true,
+            top: true,
+            end: true
+        }
+    ));
+    // 第二个表格行折成了好几行，只有最后一行画下边线。
+    assert!(table.len() > 2);
+    assert!(matches!(table[1].kind, RowKind::Table { end: false, .. }));
+    assert!(matches!(
+        table.last().unwrap().kind,
+        RowKind::Table { end: true, .. }
+    ));
+    // 各格的位置一样。
+    assert_eq!(table[1].cells[1].x, table[2].cells[1].x);
 }

@@ -60,6 +60,21 @@ pub(crate) enum RowKind {
     Rule,
     /// 段落之间的空隙。
     Space,
+    /// 表格的一行（一格的字折成多行时，一个表格行占好几行）：`header` 是表头，`top` 是整张
+    /// 表的第一行（画上边线），`end` 是一个表格行的最后一行（画下边线）。
+    Table {
+        header: bool,
+        top: bool,
+        end: bool,
+    },
+}
+
+/// 表格行里的一格：离行左边的距离、格宽和这一行的字。
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Cell {
+    pub x: f32,
+    pub w: f32,
+    pub spans: Vec<Span>,
 }
 
 /// 折好的一行。
@@ -75,6 +90,8 @@ pub(crate) struct Row {
     pub size: f32,
     /// 行高。
     pub h: f32,
+    /// 表格行的各格；别的行为空。
+    pub cells: Vec<Cell>,
 }
 
 /// 排版用的字号。
@@ -94,6 +111,10 @@ const CODE_LEADING: f32 = 1.45;
 const LIST_INDENT: f32 = 16.0;
 /// 段落之间的空隙。
 const PARAGRAPH_GAP: f32 = 5.0;
+/// 表格每格左右的留白。
+pub(crate) const CELL_PAD: f32 = 8.0;
+/// 表格最窄的一列。
+const MIN_COLUMN: f32 = 36.0;
 
 /// `style` 在字号 `size` 下的字体。
 pub(crate) fn font(style: Style, size: f32) -> Font {
@@ -125,8 +146,11 @@ enum Block {
     Blank,
     /// 代码块：语言和各行。
     Code(String, Vec<String>),
-    /// 表格的一行，原样等宽显示。
-    Table(String),
+    /// 表格：各行的各格；`header` 是第一行是表头（下面跟着 `|---|`）。
+    Table {
+        rows: Vec<Vec<String>>,
+        header: bool,
+    },
 }
 
 /// 按行切出块。
@@ -163,11 +187,27 @@ fn blocks(text: &str) -> Vec<Block> {
         } else if let Some(rest) = trimmed.strip_prefix('>') {
             out.push(Block::Quote(rest.trim_start().to_owned()));
         } else if trimmed.starts_with('|') {
-            // 表头下面的 `|---|---|` 不显示。
-            let separator = trimmed.chars().all(|c| matches!(c, '|' | '-' | ':' | ' '));
-            if !separator {
-                out.push(Block::Table(trimmed.to_owned()));
+            // 连着的 `|` 行是一张表；表头下面的 `|---|---|` 不显示，只说明上面是表头。
+            let separator =
+                |l: &str| l.contains('-') && l.chars().all(|c| matches!(c, '|' | '-' | ':' | ' '));
+            let mut rows = Vec::new();
+            let mut header = false;
+            let mut line = trimmed.to_owned();
+            loop {
+                if separator(&line) {
+                    header |= rows.len() == 1;
+                } else {
+                    rows.push(table_cells(&line));
+                }
+                match lines.peek().map(|l| l.trim()) {
+                    Some(next) if next.starts_with('|') => {
+                        line = next.to_owned();
+                        lines.next();
+                    }
+                    _ => break,
+                }
             }
+            out.push(Block::Table { rows, header });
         } else if let Some((marker, text)) = list_item(trimmed) {
             out.push(Block::Item {
                 level: indent / 2,
@@ -179,6 +219,58 @@ fn blocks(text: &str) -> Vec<Block> {
         }
     }
     out
+}
+
+/// `| a | b |` 的各格；`\|` 是格里的竖线。
+fn table_cells(line: &str) -> Vec<String> {
+    let line = line.trim();
+    let line = line.strip_prefix('|').unwrap_or(line);
+    let line = line.strip_suffix('|').unwrap_or(line);
+    let mut cells = Vec::new();
+    let mut cell = String::new();
+    let mut chars = line.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' if chars.peek() == Some(&'|') => {
+                cell.push('|');
+                chars.next();
+            }
+            '|' => cells.push(std::mem::take(&mut cell).trim().to_owned()),
+            c => cell.push(c),
+        }
+    }
+    cells.push(cell.trim().to_owned());
+    cells
+}
+
+/// 各列的宽度（含两边留白）：放得下就按最宽的字，放不下时窄列照旧，宽列平分剩下的地方。
+fn column_widths(natural: &[f32], width: f32) -> Vec<f32> {
+    let need: Vec<f32> = natural.iter().map(|w| w + 2.0 * CELL_PAD).collect();
+    if need.iter().sum::<f32>() <= width || need.is_empty() {
+        return need;
+    }
+    let mut out = vec![0.0; need.len()];
+    let mut left: Vec<usize> = (0..need.len()).collect();
+    let mut room = width;
+    loop {
+        let share = (room / left.len() as f32).max(MIN_COLUMN);
+        let (narrow, wide): (Vec<usize>, Vec<usize>) =
+            left.iter().partition(|&&i| need[i] <= share);
+        if narrow.is_empty() {
+            for i in wide {
+                out[i] = share;
+            }
+            return out;
+        }
+        for i in narrow {
+            out[i] = need[i];
+            room -= need[i];
+        }
+        if wide.is_empty() {
+            return out;
+        }
+        left = wide;
+    }
 }
 
 /// `# 标题` 的级别。
@@ -368,22 +460,12 @@ pub(crate) fn layout(
                 marker: None,
                 size: sizes.text,
                 h: text_h * 0.6,
+                cells: Vec::new(),
             }),
-            Block::Table(line) => {
-                let spans = vec![Span {
-                    text: line,
-                    style: Style::Token(TokenKind::Text),
-                }];
-                wrap_into(
-                    &mut rows,
-                    spans,
-                    width,
-                    (0.0, None),
-                    (sizes.small, code_h),
-                    RowKind::Text,
-                    measure,
-                );
-            }
+            Block::Table {
+                rows: table,
+                header,
+            } => table_rows(&mut rows, &table, header, width, sizes.small, measure),
             Block::Code(lang, lines) => code_rows(
                 &mut rows,
                 &lang,
@@ -498,7 +580,100 @@ fn space() -> Row {
         marker: None,
         size: 0.0,
         h: PARAGRAPH_GAP,
+        cells: Vec::new(),
     }
+}
+
+/// 表格：量出各列的宽度，每格的字在格里折行；一个表格行的高度按最高的那格。
+fn table_rows(
+    rows: &mut Vec<Row>,
+    table: &[Vec<String>],
+    header: bool,
+    width: f32,
+    size: f32,
+    measure: &mut dyn FnMut(Font, &str) -> f32,
+) {
+    let columns = table.iter().map(Vec::len).max().unwrap_or(0);
+    if columns == 0 {
+        return;
+    }
+    let h = (size * LEADING).round();
+    let parsed: Vec<Vec<Vec<Span>>> = (table.iter().enumerate())
+        .map(|(r, cells)| {
+            let base = if header && r == 0 {
+                Style::Bold
+            } else {
+                Style::Plain
+            };
+            (0..columns)
+                .map(|c| inline(cells.get(c).map_or("", String::as_str), base))
+                .collect()
+        })
+        .collect();
+    let mut natural = vec![0.0_f32; columns];
+    for cells in &parsed {
+        for (c, spans) in cells.iter().enumerate() {
+            let w: f32 = (spans.iter())
+                .map(|s| measure(font(s.style, size), &s.text))
+                .sum();
+            natural[c] = natural[c].max(w.ceil());
+        }
+    }
+    let widths = column_widths(&natural, width);
+    let xs: Vec<f32> = (widths.iter())
+        .scan(0.0, |x, w| {
+            let at = *x;
+            *x += w;
+            Some(at)
+        })
+        .collect();
+    if rows.last().is_some_and(|r: &Row| r.kind != RowKind::Space) {
+        rows.push(space());
+    }
+    for (r, cells) in parsed.into_iter().enumerate() {
+        // 每格各自折行。
+        let wrapped: Vec<Vec<Row>> = (cells.into_iter().enumerate())
+            .map(|(c, spans)| {
+                let mut lines = Vec::new();
+                let room = widths[c] - 2.0 * CELL_PAD;
+                let kind = RowKind::Text;
+                wrap_into(
+                    &mut lines,
+                    spans,
+                    room,
+                    (0.0, None),
+                    (size, h),
+                    kind,
+                    measure,
+                );
+                lines
+            })
+            .collect();
+        let tall = wrapped.iter().map(Vec::len).max().unwrap_or(1).max(1);
+        for line in 0..tall {
+            let cells = (wrapped.iter().enumerate())
+                .map(|(c, lines)| Cell {
+                    x: xs[c],
+                    w: widths[c],
+                    spans: lines.get(line).map(|l| l.spans.clone()).unwrap_or_default(),
+                })
+                .collect();
+            rows.push(Row {
+                spans: Vec::new(),
+                kind: RowKind::Table {
+                    header: header && r == 0,
+                    top: r == 0 && line == 0,
+                    end: line + 1 == tall,
+                },
+                indent: 0.0,
+                marker: None,
+                size,
+                h,
+                cells,
+            });
+        }
+    }
+    rows.push(space());
 }
 
 /// 代码块：按语言着色，太长的行在字符处折。
@@ -559,6 +734,7 @@ fn code_rows(
             marker: None,
             size,
             h,
+            cells: Vec::new(),
         });
     }
     mark_code_ends(&mut rows[start..]);
@@ -613,6 +789,7 @@ fn wrap_into(
         marker,
         size,
         h,
+        cells: Vec::new(),
     };
     let push_piece = |row: &mut Vec<Span>, text: &str, style: Style| match row.last_mut() {
         Some(last) if last.style == style => last.text.push_str(text),

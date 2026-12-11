@@ -29,7 +29,7 @@ const BUTTON_H: f32 = 22.0;
 
 mod markdown;
 
-use markdown::{Row, RowKind, Sizes, Style};
+use markdown::{CELL_PAD, Row, RowKind, Sizes, Style};
 
 /// 各段排好的行：段的位置 → （段的版本、宽度、行）。
 #[derive(Debug, Default)]
@@ -714,8 +714,13 @@ fn draw_rows(
             y += row.h;
             continue;
         }
+        if let RowKind::Table { header, top, end } = row.kind {
+            draw_table_row(app, frame, row, (x, y), (header, top, end), clip);
+            y += row.h;
+            continue;
+        }
         match row.kind {
-            RowKind::Space | RowKind::Text => {}
+            RowKind::Space | RowKind::Text | RowKind::Table { .. } => {}
             RowKind::Rule => {
                 let line = Rect::new(x, (y + row.h / 2.0).round(), width, 1.0);
                 frame.rect_clipped(line, 0.0, p.separator, clip);
@@ -743,15 +748,7 @@ fn draw_rows(
         let mut cx = x + row.indent;
         for span in &row.spans {
             let font = markdown::font(span.style, row.size);
-            let color = match span.style {
-                Style::Plain | Style::Bold | Style::Italic | Style::Code => p.text,
-                Style::Link => p.accent,
-                Style::Token(kind) => p.token(kind),
-                Style::Added => p.git_added,
-                Style::Deleted => p.git_deleted,
-                Style::Muted => p.text_muted,
-                Style::Error => p.error,
-            };
+            let color = span_color(p, span.style);
             if span.style == Style::Code {
                 let w = frame.measure(font, &span.text);
                 let h = (row.size * 1.3).round();
@@ -761,6 +758,59 @@ fn draw_rows(
             cx = frame.text(font, (cx, base), &span.text, color, clip);
         }
         y += row.h;
+    }
+}
+
+/// 表格的一行：表头铺底色，四周和格间画线，各格的字从格的左边留白处开始。
+fn draw_table_row(
+    app: &App,
+    frame: &mut Frame<'_>,
+    row: &Row,
+    (x, y): (f32, f32),
+    (header, top, end): (bool, bool, bool),
+    clip: Rect,
+) {
+    let p = &*app.palette;
+    let Some(last) = row.cells.last() else {
+        return;
+    };
+    let w = last.x + last.w;
+    if header {
+        frame.rect_clipped(Rect::new(x, y, w, row.h), 0.0, p.hover, clip);
+    }
+    let line = |frame: &mut Frame<'_>, rect: Rect| frame.rect_clipped(rect, 0.0, p.border, clip);
+    if top {
+        line(frame, Rect::new(x, y, w, 1.0));
+    }
+    if end {
+        line(frame, Rect::new(x, y + row.h - 1.0, w, 1.0));
+    }
+    for cell in &row.cells {
+        line(frame, Rect::new(x + cell.x, y, 1.0, row.h));
+    }
+    line(frame, Rect::new(x + w - 1.0, y, 1.0, row.h));
+    let base = (y + row.h / 2.0 + row.size * 0.36).round();
+    for cell in &row.cells {
+        let cell_clip = Rect::new(x + cell.x, y, cell.w - CELL_PAD / 2.0, row.h).intersect(clip);
+        let mut cx = x + cell.x + CELL_PAD;
+        for span in &cell.spans {
+            let font = markdown::font(span.style, row.size);
+            let color = span_color(p, span.style);
+            cx = frame.text(font, (cx, base), &span.text, color, cell_clip);
+        }
+    }
+}
+
+/// 一段字的颜色。
+fn span_color(p: &crate::theme::Palette, style: Style) -> Color {
+    match style {
+        Style::Plain | Style::Bold | Style::Italic | Style::Code => p.text,
+        Style::Link => p.accent,
+        Style::Token(kind) => p.token(kind),
+        Style::Added => p.git_added,
+        Style::Deleted => p.git_deleted,
+        Style::Muted => p.text_muted,
+        Style::Error => p.error,
     }
 }
 
