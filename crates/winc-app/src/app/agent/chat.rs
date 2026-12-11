@@ -12,6 +12,7 @@
 
 mod attach;
 mod mention;
+mod models;
 mod options;
 mod status;
 mod tools;
@@ -142,8 +143,10 @@ pub(crate) struct ChatState {
     pub area: Rect,
     /// 各 Agent 的设置。
     pub settings: std::collections::HashMap<Backend, Settings>,
-    /// 现在这个 Agent 能选的模型。
+    /// 现在这个 Agent 能选的模型：先是上次记下的，Agent 给出最新的后换掉。
     pub models: Vec<ModelInfo>,
+    /// `models` 是这次 Agent 给出的最新列表。
+    pub models_fresh: bool,
     /// Agent 说的现在的权限模式。
     pub agent_mode: Option<String>,
     /// Agent 说的现在的思考强度。
@@ -202,6 +205,7 @@ impl Default for ChatState {
             live_dismissed: None,
             settings: std::collections::HashMap::new(),
             models: Vec::new(),
+            models_fresh: false,
             agent_mode: None,
             agent_effort: None,
             menu: None,
@@ -272,6 +276,7 @@ impl App {
         self.agent.chat.open = true;
         self.agent.chat.in_panel = true;
         self.reveal_aux_panel(dock);
+        self.warm_agent_chat();
         self.set_focus(Focus::AgentInput);
         self.relayout();
         self.request_redraw();
@@ -285,6 +290,18 @@ impl App {
         chat.in_panel = false;
         chat.stop();
         self.after_aux_tab_closed(dock);
+    }
+
+    /// 面板显示出来、换了 Agent 时：先显示上次记下的模型列表，在后台启动会话（只握手，不提问），
+    /// 模型菜单和第一次提问就不用等 Agent 启动。
+    fn warm_agent_chat(&mut self) {
+        if !self.agent_wanted() || self.agent.chat.chat.is_some() {
+            return;
+        }
+        if !self.agent.chat.models_fresh {
+            self.agent.chat.load_cached_models();
+        }
+        self.start_agent_chat(None);
     }
 
     /// 聊天标签正在显示。
@@ -332,7 +349,7 @@ impl App {
             return;
         }
         chat.backend = backend;
-        chat.models.clear();
+        chat.load_cached_models();
         chat.agent_mode = None;
         chat.agent_effort = None;
         chat.plan.clear();
@@ -344,6 +361,9 @@ impl App {
                 EntryKind::Note,
                 t!("agent-chat-switched", agent = backend.name()),
             );
+        }
+        if self.agent_chat_shown() {
+            self.warm_agent_chat();
         }
         self.request_redraw();
     }
@@ -553,7 +573,7 @@ impl App {
         match event {
             Event::Ready { model } => chat.model = Some(model).filter(|m| !m.is_empty()),
             Event::Models(models) => {
-                chat.models = models;
+                chat.fresh_models(models);
                 self.refresh_agent_menu();
             }
             Event::Mode(mode) => chat.agent_mode = Some(mode),

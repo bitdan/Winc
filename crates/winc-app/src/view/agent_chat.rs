@@ -359,6 +359,8 @@ fn draw_menu(app: &App, frame: &mut Frame<'_>, area: Rect, hits: &mut Vec<(Rect,
 
 /// 分隔线占的高度。
 const SEP_H: f32 = 9.0;
+/// 菜单底下说明的高度。
+const NOTE_H: f32 = 24.0;
 
 /// 菜单每行的高度：有说明的两行字。
 fn menu_row_h(menu: &ChatMenu) -> f32 {
@@ -382,7 +384,8 @@ fn menu_card(
     let row_h = menu_row_h(menu);
     let lines = menu.items.len().max(1) as f32;
     let seps = menu.items.iter().filter(|i| i.separator).count() as f32;
-    let full = lines * row_h + seps * SEP_H + 8.0;
+    let note = if menu.note.is_empty() { 0.0 } else { NOTE_H };
+    let full = lines * row_h + seps * SEP_H + note + 8.0;
     let card = match beside {
         None => {
             let above = menu.anchor.y - 4.0 - area.y - 4.0;
@@ -436,6 +439,20 @@ fn draw_menu_items(
     }
     let open_sub = menu.sub.is_some();
     let (mx, my) = app.mouse_position();
+    // 底下的说明占最后一行。
+    let bottom = if menu.note.is_empty() {
+        card.bottom() - 4.0
+    } else {
+        let line = card.bottom() - 4.0 - NOTE_H;
+        frame.rect(
+            Rect::new(card.x + 8.0, line.round(), card.w - 16.0, 1.0),
+            p.border,
+        );
+        let base = (line + NOTE_H / 2.0 + size * 0.36).round();
+        let note = ellipsize(frame, small, &menu.note, card.w - 20.0);
+        frame.text(small, (card.x + 12.0, base), &note, p.text_dim, card);
+        line
+    };
     let mut y = card.y + 4.0;
     for (index, item) in menu.items.iter().enumerate() {
         if item.separator {
@@ -443,7 +460,7 @@ fn draw_menu_items(
             frame.rect(Rect::new(card.x + 8.0, line, card.w - 16.0, 1.0), p.border);
             y += SEP_H;
         }
-        if y + row_h > card.bottom() - 3.5 {
+        if y + row_h > bottom + 0.5 {
             break;
         }
         let row = Rect::new(card.x + 4.0, y, card.w - 8.0, row_h);

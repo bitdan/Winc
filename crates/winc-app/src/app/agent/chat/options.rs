@@ -73,6 +73,8 @@ pub(crate) struct ChatMenu {
     pub items: Vec<MenuItem>,
     /// 没有项时显示的话（例如「正在加载模型…」）。
     pub empty: String,
+    /// 列表底下的一行说明（例如「正在更新」）；没有时为空。
+    pub note: String,
     /// 开着的二级菜单（思考强度），锚在弹出它的那一行上。
     pub sub: Option<Box<ChatMenu>>,
 }
@@ -192,11 +194,13 @@ impl App {
                 self.list_agent_sessions();
             }
             let (items, empty) = self.agent_menu_items(kind);
+            let note = self.agent_menu_note(kind);
             self.agent.chat.menu = Some(ChatMenu {
                 kind,
                 anchor,
                 items,
                 empty,
+                note,
                 sub: None,
             });
         }
@@ -213,13 +217,25 @@ impl App {
             .and_then(|m| m.sub.as_ref())
             .map(|s| s.kind)
             .map(|kind| self.agent_menu_items(kind));
+        let note = self.agent_menu_note(kind);
         if let Some(menu) = self.agent.chat.menu.as_mut() {
             menu.items = items;
             menu.empty = empty;
+            menu.note = note;
             if let (Some(open), Some((items, empty))) = (menu.sub.as_mut(), sub) {
                 open.items = items;
                 open.empty = empty;
             }
+        }
+    }
+
+    /// 菜单 `kind` 底下的说明：模型列表还是上次记下的时，注明正在向 Agent 要最新的。
+    fn agent_menu_note(&self, kind: MenuKind) -> String {
+        let chat = &self.agent.chat;
+        if kind == MenuKind::Model && !chat.models_fresh && !chat.models.is_empty() {
+            t!("agent-chat-models-updating", agent = chat.backend.name())
+        } else {
+            String::new()
         }
     }
 
@@ -236,6 +252,7 @@ impl App {
                 anchor,
                 items,
                 empty,
+                note: String::new(),
                 sub: None,
             })),
             _ => None,
