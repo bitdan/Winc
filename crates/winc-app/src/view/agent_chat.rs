@@ -28,6 +28,7 @@ const INPUT_ROWS: f32 = 8.0;
 const BUTTON_H: f32 = 22.0;
 
 mod markdown;
+mod status;
 
 use markdown::{CELL_PAD, Row, RowKind, Sizes, Style};
 
@@ -178,9 +179,19 @@ pub(in crate::view) fn draw_agent_chat(app: &mut App, frame: &mut Frame<'_>) {
     // 附件标签。
     bottom = draw_attachments(app, frame, (area, bottom), &mut hits);
 
-    // 本次会话的改动。
-    if !app.agent.chat.changes.is_empty() {
-        bottom = draw_changes(app, frame, (area, bottom), &mut hits) - 6.0;
+    // 状态条：计划、子代理、改动；展开的一项画在它上方。
+    let strip_top = status::draw_strip(app, frame, (area, bottom), &mut hits);
+    if strip_top < bottom {
+        bottom = strip_top - 4.0;
+        match app.agent.chat.open_strip() {
+            Some(crate::app::agent::chat::Strip::Changes) => {
+                bottom = draw_changes(app, frame, (area, bottom), &mut hits) - 6.0;
+            }
+            Some(item) => {
+                bottom = status::draw_list(app, frame, item, (area, bottom), &mut hits) - 6.0;
+            }
+            None => {}
+        }
     }
 
     // 审批卡片。
@@ -210,7 +221,11 @@ fn draw_bar(app: &App, frame: &mut Frame<'_>, bar: Rect, hits: &mut Vec<(Rect, C
     let chat = &app.agent.chat;
     let y = bar.y + (bar.h - BUTTON_H) / 2.0;
     let mut right = bar.right() - PAD + 4.0;
-    for hit in [ChatHit::Menu(MenuKind::More), ChatHit::New] {
+    for hit in [
+        ChatHit::Menu(MenuKind::More),
+        ChatHit::New,
+        ChatHit::Menu(MenuKind::History),
+    ] {
         let rect = Rect::new(right - BUTTON_H, y, BUTTON_H, BUTTON_H);
         let open = matches!(hit, ChatHit::Menu(kind) if chat.menu.as_ref().is_some_and(|m| m.kind == kind));
         if open {
@@ -221,6 +236,9 @@ fn draw_bar(app: &App, frame: &mut Frame<'_>, bar: Rect, hits: &mut Vec<(Rect, C
         let center = (rect.x + rect.w / 2.0, rect.y + rect.h / 2.0);
         match hit {
             ChatHit::New => crate::icons::plus(frame, center, 12.0, p.text_muted, bar),
+            ChatHit::Menu(MenuKind::History) => {
+                crate::icons::history(frame, center, p.text_muted, bar);
+            }
             _ => crate::icons::more(frame, center, p.text_muted, bar),
         }
         hits.push((rect, hit));
@@ -367,11 +385,18 @@ fn menu_card(
     let full = lines * row_h + seps * SEP_H + 8.0;
     let card = match beside {
         None => {
-            let room = (menu.anchor.y - 4.0 - area.y - 4.0).max(row_h + 8.0);
-            let h = full.min(room);
+            let above = menu.anchor.y - 4.0 - area.y - 4.0;
+            let below = area.bottom() - menu.anchor.bottom() - 8.0;
             let w = (area.w - 2.0 * PAD).min(300.0).max(menu.anchor.w);
             let x = menu.anchor.x.min(area.right() - PAD - w).max(area.x + PAD);
-            Rect::new(x, menu.anchor.y - 4.0 - h, w, h)
+            // 上方放不下、下方更宽敞时（顶栏的菜单）往下弹。
+            if full > above && below > above {
+                let h = full.min(below.max(row_h + 8.0));
+                Rect::new(x, menu.anchor.bottom() + 4.0, w, h)
+            } else {
+                let h = full.min(above.max(row_h + 8.0));
+                Rect::new(x, menu.anchor.y - 4.0 - h, w, h)
+            }
         }
         Some(parent) => {
             let w = 160.0_f32.min(area.w - 2.0 * PAD);
@@ -911,12 +936,8 @@ fn draw_changes(
 ) -> f32 {
     let p = &*app.palette;
     let chat = &app.agent.chat;
-    let shown = if chat.changes_open {
-        chat.changes.len().min(CHANGE_ROWS)
-    } else {
-        0
-    };
-    let more = chat.changes_open && chat.changes.len() > CHANGE_ROWS;
+    let shown = chat.changes.len().min(CHANGE_ROWS);
+    let more = chat.changes.len() > CHANGE_ROWS;
     let rows = shown + usize::from(more);
     let h = 26.0 + rows as f32 * CHANGE_H + if rows > 0 { 4.0 } else { 0.0 };
     let card = Rect::new(area.x + PAD, bottom - h, area.w - 2.0 * PAD, h);
@@ -929,8 +950,7 @@ fn draw_changes(
     // 标题行。
     let head = Rect::new(card.x, card.y, card.w, 26.0);
     let base = (head.y + head.h / 2.0 + size * 0.36).round();
-    let arrow = if chat.changes_open { "▾" } else { "▸" };
-    frame.text(small, (head.x + 10.0, base), arrow, p.text_dim, card);
+    frame.text(small, (head.x + 10.0, base), "▾", p.text_dim, card);
     let (added, deleted) =
         (chat.changes.iter()).fold((0, 0), |(a, d), c| (a + c.added, d + c.deleted));
     let title = t!("agent-chat-changes", count = chat.changes.len());

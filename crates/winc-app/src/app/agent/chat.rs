@@ -13,11 +13,13 @@
 mod attach;
 mod mention;
 mod options;
+mod status;
 mod tools;
 
 pub(crate) use attach::Attachment;
 pub(crate) use mention::MENTION_ROWS;
 pub(crate) use options::{ChatMenu, MenuKind, mode_label};
+pub(crate) use status::{AgentRun, Strip};
 pub(crate) use tools::Tool;
 
 use std::collections::VecDeque;
@@ -73,6 +75,8 @@ pub(crate) enum ChatHit {
     Pick(usize),
     /// 选二级菜单（思考强度）里第几项。
     SubPick(usize),
+    /// 展开或收起状态条上的一项。
+    Strip(Strip),
     /// 发送；回答中是停止。
     Send,
     /// 新对话。
@@ -156,8 +160,14 @@ pub(crate) struct ChatState {
     pub mention_closed: Option<usize>,
     /// 本次会话改过的文件。
     pub changes: Vec<tools::SessionChange>,
-    /// 改动列表点开了。
-    pub changes_open: bool,
+    /// 状态条上展开着的一项。
+    pub strip: Option<Strip>,
+    /// Agent 现在的计划。
+    pub plan: Vec<winc_agent::chat::PlanStep>,
+    /// 这次会话的子代理。
+    pub agents: Vec<AgentRun>,
+    /// 历史会话；还在读时为 `None`。
+    pub sessions: Option<Vec<winc_agent::chat::SessionInfo>>,
     /// 点了一次「全部丢弃」，等再点一次确认。
     pub confirm_discard: bool,
     /// 上一帧图标栏里 Agent 按钮的位置；没画时为 `None`。
@@ -195,7 +205,10 @@ impl Default for ChatState {
             agent_mode: None,
             agent_effort: None,
             menu: None,
-            changes_open: false,
+            strip: None,
+            plan: Vec::new(),
+            agents: Vec::new(),
+            sessions: None,
             confirm_discard: false,
             layout: Default::default(),
             next_revision: 0,
@@ -322,6 +335,9 @@ impl App {
         chat.models.clear();
         chat.agent_mode = None;
         chat.agent_effort = None;
+        chat.plan.clear();
+        chat.agents.clear();
+        chat.strip = None;
         if chat.chat.is_some() || !chat.entries.is_empty() {
             chat.stop();
             chat.push(
@@ -337,6 +353,9 @@ impl App {
         let chat = &mut self.agent.chat;
         chat.stop();
         chat.entries.clear();
+        chat.plan.clear();
+        chat.agents.clear();
+        chat.strip = None;
         chat.scroll = 0.0;
         chat.follow = true;
         self.request_redraw();
@@ -387,11 +406,8 @@ impl App {
             ChatHit::New => self.new_agent_chat(),
             ChatHit::Toggle(index) => self.toggle_agent_tool(index),
             ChatHit::Diff(index) => self.open_agent_tool_diff(index),
-            ChatHit::Changes => {
-                let chat = &mut self.agent.chat;
-                chat.changes_open = !chat.changes_open;
-                chat.confirm_discard = false;
-            }
+            ChatHit::Changes => self.toggle_agent_strip(Strip::Changes),
+            ChatHit::Strip(item) => self.toggle_agent_strip(item),
             ChatHit::KeepAll => self.keep_agent_changes(),
             ChatHit::DiscardAll => self.discard_agent_changes(),
             ChatHit::ChangeDiff(index) => self.open_agent_change_at(index),
@@ -460,7 +476,7 @@ impl App {
         let labels: Vec<String> = (attachments.iter())
             .map(|a| self.attachment_label(a))
             .collect();
-        if self.agent.chat.chat.is_none() && !self.start_agent_chat() {
+        if self.agent.chat.chat.is_none() && !self.start_agent_chat(None) {
             return;
         }
         let chat = &mut self.agent.chat;
@@ -483,8 +499,9 @@ impl App {
         self.request_redraw();
     }
 
-    /// 在打开的目录（没有时在当前目录）启动选中的 Agent；失败时提示，返回是否启动了。
-    fn start_agent_chat(&mut self) -> bool {
+    /// 在打开的目录（没有时在当前目录）启动选中的 Agent，`resume` 是要续上的历史会话；失败时
+    /// 提示，返回是否启动了。
+    fn start_agent_chat(&mut self, resume: Option<&str>) -> bool {
         let Some(proxy) = self.link.proxy.clone() else {
             return false;
         };
@@ -499,7 +516,7 @@ impl App {
             .unwrap_or_default();
         let backend = self.agent.chat.backend;
         let settings = self.agent.chat.settings();
-        match Chat::start(backend, &cwd, &settings, wake) {
+        match Chat::start(backend, &cwd, &settings, resume, wake) {
             Ok(chat) => {
                 self.agent.chat.chat = Some(chat);
                 true
@@ -574,6 +591,10 @@ impl App {
                 );
                 chat.push(EntryKind::Error, message);
             }
+            Event::Plan(plan) => chat.set_plan(plan),
+            Event::SubAgent { id, title, done } => chat.agent_run(id, title, done),
+            Event::Sessions(list) => self.agent_sessions_listed(list),
+            Event::History(past) => chat.restore(past),
             Event::Exited(error) => {
                 let agent = chat.backend.name();
                 chat.stop();

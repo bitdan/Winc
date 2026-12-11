@@ -28,6 +28,8 @@ pub(crate) enum MenuKind {
     Effort,
     /// 顶栏的「更多」：导出对话……
     More,
+    /// 顶栏的历史会话。
+    History,
 }
 
 /// 菜单里的一项。
@@ -184,7 +186,10 @@ impl App {
         } else {
             // 模型列表要有会话才有：先启动（只握手）。
             if kind == MenuKind::Model && self.agent.chat.chat.is_none() {
-                self.start_agent_chat();
+                self.start_agent_chat(None);
+            }
+            if kind == MenuKind::History {
+                self.list_agent_sessions();
             }
             let (items, empty) = self.agent_menu_items(kind);
             self.agent.chat.menu = Some(ChatMenu {
@@ -308,6 +313,16 @@ impl App {
                 )];
                 (items, String::new())
             }
+            MenuKind::History => {
+                let items = (chat.session_items().into_iter())
+                    .map(|(title, when)| item(title, when, false))
+                    .collect();
+                let empty = match chat.sessions {
+                    None => t!("agent-chat-sessions-loading"),
+                    Some(_) => t!("agent-chat-no-sessions"),
+                };
+                (items, empty.to_owned())
+            }
         }
     }
 
@@ -387,6 +402,10 @@ impl App {
                 if index == 0 {
                     self.export_agent_chat();
                 }
+                return;
+            }
+            MenuKind::History => {
+                self.resume_agent_session(index);
                 return;
             }
         }
