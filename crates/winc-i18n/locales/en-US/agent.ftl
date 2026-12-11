@@ -99,3 +99,7 @@ agent-chat-no-sessions = No earlier sessions in this folder
 agent-time-hours-ago = { $count } h ago
 agent-time-days-ago = { $count } d ago
 agent-chat-models-updating = Getting the latest models from { $agent }…
+agent-chat-allow-always = Always allow
+agent-chat-allow-session = Allow for this session
+agent-chat-allowed-always = allowed, won’t ask again
+agent-chat-allowed-session = allowed for this session

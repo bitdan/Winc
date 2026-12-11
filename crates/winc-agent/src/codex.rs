@@ -27,8 +27,8 @@ use std::path::Path;
 use winc_config::Json;
 
 use crate::chat::{
-    Approval, ApprovalKind, Event, FileChange, Handled, Input, ModelInfo, Past, PlanStep, Protocol,
-    SessionInfo, Settings, StepStatus,
+    Approval, ApprovalKind, Decision, Event, FileChange, Handled, Input, ModelInfo, Past, PlanStep,
+    Protocol, Remember, SessionInfo, Settings, StepStatus,
 };
 
 /// 本端发出、还在等答复的请求。
@@ -195,6 +195,9 @@ impl Session {
                 out.events.push(Event::Ready {
                     model: model.to_owned(),
                 });
+                if let Some(thread) = &self.thread {
+                    out.events.push(Event::Session(thread.clone()));
+                }
                 if let Some(effort) = result.get("reasoningEffort").and_then(Json::as_str) {
                     out.events.push(Event::Effort(effort.to_owned()));
                 }
@@ -372,6 +375,7 @@ impl Session {
         out.events.push(Event::Approval(Approval {
             id: id.clone(),
             what,
+            remember: Remember::Session,
         }));
     }
 }
@@ -412,8 +416,12 @@ fn history(turns: &[Json]) -> Vec<Past> {
 }
 
 /// 审批的答复。
-pub(crate) fn decision(id: &Json, accept: bool) -> String {
-    let decision = if accept { "accept" } else { "decline" };
+pub(crate) fn decision(id: &Json, decision: Decision) -> String {
+    let decision = match decision {
+        Decision::Allow => "accept",
+        Decision::AllowAndRemember => "acceptForSession",
+        Decision::Deny => "decline",
+    };
     let result = Json::object([("decision", Json::String(decision.into()))]);
     Json::object([("id", id.clone()), ("result", result)]).compact()
 }
@@ -520,8 +528,8 @@ impl Protocol for Session {
         Session::interrupt(self)
     }
 
-    fn approve(&mut self, id: &Json, accept: bool) -> Vec<String> {
-        vec![decision(id, accept)]
+    fn approve(&mut self, id: &Json, decision: Decision) -> Vec<String> {
+        vec![self::decision(id, decision)]
     }
 
     fn configure(&mut self, settings: &Settings) -> Vec<String> {

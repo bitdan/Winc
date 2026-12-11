@@ -30,8 +30,8 @@ use std::path::{Path, PathBuf};
 use winc_config::Json;
 
 use crate::chat::{
-    Approval, ApprovalKind, Event, FileChange, Handled, Input, ModelInfo, Past, PlanStep, Protocol,
-    SessionInfo, Settings, StepStatus,
+    Approval, ApprovalKind, Decision, Event, FileChange, Handled, Input, ModelInfo, Past, PlanStep,
+    Protocol, Remember, SessionInfo, Settings, StepStatus,
 };
 
 /// `claude` 的参数。
@@ -65,8 +65,9 @@ pub(crate) struct Session {
     next_id: u64,
     /// 调用过的工具：编号 → （工具名，参数），工具的结果只带编号。
     tools: HashMap<String, (String, Json)>,
-    /// 等待答复的权限请求：编号 → 参数（允许时原样交回）。
-    asked: HashMap<String, Json>,
+    /// 等待答复的权限请求：编号 → 参数（允许时原样交回）和 Claude 建议的允许规则（「总是允许」时
+    /// 交回）。
+    asked: HashMap<String, (Json, Json)>,
     /// 正在输出的内容块是文字。
     in_text: bool,
     /// `TaskCreate` 记下的待办：编号和这一步。
@@ -200,22 +201,27 @@ impl Protocol for Session {
         vec![self.control_request("", request)]
     }
 
-    fn approve(&mut self, id: &Json, accept: bool) -> Vec<String> {
-        let input = (id.as_str())
+    fn approve(&mut self, id: &Json, decision: Decision) -> Vec<String> {
+        let (input, suggestions) = (id.as_str())
             .and_then(|id| self.asked.remove(id))
-            .unwrap_or_else(|| Json::object::<&str>([]));
-        let decision = if accept {
-            Json::object([
-                ("behavior", Json::String("allow".into())),
-                ("updatedInput", input),
-            ])
-        } else {
+            .unwrap_or_else(|| (Json::object::<&str>([]), Json::Null));
+        let reply = if decision == Decision::Deny {
             Json::object([
                 ("behavior", Json::String("deny".into())),
                 ("message", Json::String("用户在 Winc 里拒绝了".into())),
             ])
+        } else {
+            let mut fields = vec![
+                ("behavior", Json::String("allow".into())),
+                ("updatedInput", input),
+            ];
+            // 总是允许：把 Claude 建议的允许规则交回，它记下来，以后同样的操作不再问。
+            if decision == Decision::AllowAndRemember && suggestions.as_array().is_some() {
+                fields.push(("updatedPermissions", suggestions));
+            }
+            Json::object(fields)
         };
-        vec![control_response(id, Ok(decision))]
+        vec![control_response(id, Ok(reply))]
     }
 
     fn busy(&self) -> bool {
@@ -229,9 +235,15 @@ impl Protocol for Session {
         };
         let text = |key: &str| message.get(key).and_then(Json::as_str).unwrap_or("");
         match text("type") {
-            "system" if text("subtype") == "init" => out.events.push(Event::Ready {
-                model: text("model").to_owned(),
-            }),
+            "system" if text("subtype") == "init" => {
+                out.events.push(Event::Ready {
+                    model: text("model").to_owned(),
+                });
+                if !text("session_id").is_empty() {
+                    out.events
+                        .push(Event::Session(text("session_id").to_owned()));
+                }
+            }
             "stream_event" => self.stream(message.get("event").unwrap_or(&Json::Null), &mut out),
             "assistant" => {
                 for block in blocks(&message) {
@@ -390,10 +402,22 @@ impl Session {
                 detail: detail(name, &input),
             },
         };
+        // Claude 建议的允许规则：有的才能「总是允许」。
+        let suggestions = request
+            .get("permission_suggestions")
+            .filter(|s| s.as_array().is_some_and(|a| !a.is_empty()))
+            .cloned()
+            .unwrap_or(Json::Null);
+        let remember = if suggestions == Json::Null {
+            Remember::No
+        } else {
+            Remember::Always
+        };
         if let Some(key) = id.as_str() {
-            self.asked.insert(key.to_owned(), input);
+            self.asked.insert(key.to_owned(), (input, suggestions));
         }
-        out.events.push(Event::Approval(Approval { id, what }));
+        out.events
+            .push(Event::Approval(Approval { id, what, remember }));
     }
 }
 

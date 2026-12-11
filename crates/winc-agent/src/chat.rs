@@ -135,6 +135,32 @@ pub struct Approval {
     pub id: Json,
     /// 要审批的内容。
     pub what: ApprovalKind,
+    /// 能不能「记住」这次的允许，记多久。
+    pub remember: Remember,
+}
+
+/// 允许时能记住多久。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Remember {
+    /// 不能记住：每次都问。
+    #[default]
+    No,
+    /// 这次会话里都允许（Codex 的 `acceptForSession`）。
+    Session,
+    /// 以后都允许：按 Agent 给的建议加允许规则（Claude 的 `permission_suggestions`，记在项目的
+    /// `.claude/settings.local.json` 等处）。
+    Always,
+}
+
+/// 对审批的答复。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Decision {
+    /// 允许这一次。
+    Allow,
+    /// 允许并记住，见 [`Remember`]。
+    AllowAndRemember,
+    /// 拒绝。
+    Deny,
 }
 
 /// 审批的内容。
@@ -171,6 +197,8 @@ pub enum Event {
         /// 模型名。
         model: String,
     },
+    /// 会话的编号：之后用 [`Chat::start`] 的 `resume` 续上它。
+    Session(String),
     /// 能选的模型。
     Models(Vec<ModelInfo>),
     /// Agent 现在的权限模式。
@@ -307,7 +335,7 @@ pub(crate) trait Protocol: Send {
     /// 打断正在进行的一轮。
     fn interrupt(&mut self) -> Vec<String>;
     /// 答复审批 `id`。
-    fn approve(&mut self, id: &Json, accept: bool) -> Vec<String>;
+    fn approve(&mut self, id: &Json, decision: Decision) -> Vec<String>;
     /// 改设置：Claude 马上生效，Codex 从下一轮起生效。
     fn configure(&mut self, settings: &Settings) -> Vec<String>;
     /// 是否正在回答。
@@ -485,9 +513,9 @@ impl Chat {
         self.shared.send(send);
     }
 
-    /// 答复审批 `id`：允许或拒绝。
-    pub fn approve(&self, id: &Json, accept: bool) {
-        let send = self.shared.protocol().approve(id, accept);
+    /// 答复审批 `id`：允许、允许并记住或拒绝。
+    pub fn approve(&self, id: &Json, decision: Decision) {
+        let send = self.shared.protocol().approve(id, decision);
         self.shared.send(send);
     }
 

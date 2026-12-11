@@ -32,9 +32,12 @@ fn questions_wait_for_the_thread_then_go_out() {
     let handled = ready(&mut session);
     assert_eq!(
         handled.events,
-        vec![Event::Ready {
-            model: "gpt-x".into()
-        }]
+        vec![
+            Event::Ready {
+                model: "gpt-x".into()
+            },
+            Event::Session("t1".into())
+        ]
     );
     assert_eq!(handled.send.len(), 1);
     let turn = &handled.send[0];
@@ -127,7 +130,7 @@ fn approvals_carry_the_request_and_the_pending_changes() {
         }
     );
     assert_eq!(
-        decision(&approval.id, true),
+        decision(&approval.id, Decision::Allow),
         r#"{"id":"r1","result":{"decision":"accept"}}"#
     );
 
@@ -141,7 +144,7 @@ fn approvals_carry_the_request_and_the_pending_changes() {
         matches!(&approval.what, ApprovalKind::Command { command, .. } if command == "rm -rf x")
     );
     assert_eq!(
-        decision(&approval.id, false),
+        decision(&approval.id, Decision::Deny),
         r#"{"id":7,"result":{"decision":"decline"}}"#
     );
 }

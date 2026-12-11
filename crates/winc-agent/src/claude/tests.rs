@@ -96,7 +96,7 @@ fn permission_requests_round_trip() {
             }]
         }
     );
-    let allow = s.approve(&approval.id, true);
+    let allow = s.approve(&approval.id, Decision::Allow);
     let reply = Json::parse(&allow[0]).unwrap();
     let response = reply.get("response").unwrap();
     assert_eq!(field(&reply, "type"), "control_response");
@@ -118,7 +118,7 @@ fn permission_requests_round_trip() {
             reason: Some("clean".into())
         }
     );
-    let deny = s.approve(&approval.id, false);
+    let deny = s.approve(&approval.id, Decision::Deny);
     assert!(deny[0].contains(r#""behavior":"deny""#));
 
     let fetch = s.handle(
@@ -306,4 +306,27 @@ fn lists_this_machines_sessions() {
     }
     let past = history(Path::new("F:\\project\\Winc"), &list[0].id);
     println!("history items: {}", past.len());
+}
+
+#[test]
+fn always_allow_hands_back_claudes_suggested_rules() {
+    let mut s = session();
+    let asked = s.handle(
+        r#"{"type":"control_request","request_id":"r9","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"git status"},"permission_suggestions":[{"type":"addRules","rules":[{"toolName":"Bash","ruleContent":"git status"}],"behavior":"allow","destination":"localSettings"}]}}"#,
+    );
+    let Some(Event::Approval(approval)) = asked.events.first() else {
+        panic!("{asked:?}");
+    };
+    assert_eq!(approval.remember, Remember::Always);
+    let reply = s.approve(&approval.id, Decision::AllowAndRemember);
+    assert!(reply[0].contains("updatedPermissions"), "{}", reply[0]);
+    // 没有建议的不能记住；只允许一次时不带规则。
+    let plain = s.handle(
+        r#"{"type":"control_request","request_id":"r10","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"ls"}}}"#,
+    );
+    let Some(Event::Approval(approval)) = plain.events.first() else {
+        panic!("{plain:?}");
+    };
+    assert_eq!(approval.remember, Remember::No);
+    assert!(!s.approve(&approval.id, Decision::Allow)[0].contains("updatedPermissions"));
 }

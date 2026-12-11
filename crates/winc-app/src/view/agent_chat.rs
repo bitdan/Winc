@@ -4,7 +4,7 @@
 //! 宽度折行，折好的行按段缓存（段改了或宽度变了才重折）。
 
 use cpui_render::{Color, Font, Frame, Rect};
-use winc_agent::chat::ApprovalKind;
+use winc_agent::chat::{Approval, ApprovalKind, Remember};
 use winc_i18n::t;
 
 use super::fields::{AREA_LINE, draw_area_field, wrap_area_field};
@@ -196,7 +196,7 @@ pub(in crate::view) fn draw_agent_chat(app: &mut App, frame: &mut Frame<'_>) {
 
     // 审批卡片。
     if let Some(approval) = app.agent.chat.approvals.front().cloned() {
-        bottom = draw_approval(app, frame, &approval.what, (area, bottom), &mut hits) - 6.0;
+        bottom = draw_approval(app, frame, &approval, (area, bottom), &mut hits) - 6.0;
     }
 
     let transcript = Rect::new(
@@ -526,10 +526,11 @@ fn hover_fill(app: &App, frame: &mut Frame<'_>, rect: Rect) {
 fn draw_approval(
     app: &App,
     frame: &mut Frame<'_>,
-    what: &ApprovalKind,
+    approval: &Approval,
     (area, bottom): (Rect, f32),
     hits: &mut Vec<(Rect, ChatHit)>,
 ) -> f32 {
+    let what = &approval.what;
     let p = &*app.palette;
     let width = area.w - 2.0 * PAD - 20.0;
     let font = Font::ui(app.fonts.ui_small);
@@ -576,10 +577,17 @@ fn draw_approval(
     }
     let mut right = card.right() - 8.0;
     let by = card.bottom() - 8.0 - BUTTON_H;
-    for (label, hit, primary) in [
-        (t!("agent-chat-deny"), ChatHit::Deny, false),
-        (t!("agent-chat-allow"), ChatHit::Allow, true),
-    ] {
+    let remember = match approval.remember {
+        Remember::No => None,
+        Remember::Session => Some(t!("agent-chat-allow-session")),
+        Remember::Always => Some(t!("agent-chat-allow-always")),
+    };
+    let buttons = [
+        Some((t!("agent-chat-deny"), ChatHit::Deny, false)),
+        remember.map(|label| (label, ChatHit::AlwaysAllow, false)),
+        Some((t!("agent-chat-allow"), ChatHit::Allow, true)),
+    ];
+    for (label, hit, primary) in buttons.into_iter().flatten() {
         let w = frame.measure(font, label) + 20.0;
         let rect = Rect::new(right - w, by, w, BUTTON_H);
         if primary {

@@ -99,3 +99,7 @@ agent-chat-no-sessions = 这个目录下还没有历史会话
 agent-time-hours-ago = { $count } 小时前
 agent-time-days-ago = { $count } 天前
 agent-chat-models-updating = 正在从 { $agent } 获取最新的模型列表…
+agent-chat-allow-always = 总是允许
+agent-chat-allow-session = 本次会话都允许
+agent-chat-allowed-always = 已允许，以后不再问
+agent-chat-allowed-session = 已允许，本次会话不再问

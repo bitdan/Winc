@@ -14,6 +14,7 @@ mod attach;
 mod mention;
 mod models;
 mod options;
+mod saved;
 mod status;
 mod tools;
 
@@ -26,7 +27,9 @@ pub(crate) use tools::Tool;
 use std::collections::VecDeque;
 
 use cpui_render::Rect;
-use winc_agent::chat::{Approval, ApprovalKind, Backend, Chat, Event, Input, ModelInfo, Settings};
+use winc_agent::chat::{
+    Approval, ApprovalKind, Backend, Chat, Decision, Event, Input, ModelInfo, Remember, Settings,
+};
 use winc_i18n::t;
 
 use crate::app::lifecycle::notice::NoticeKind;
@@ -106,6 +109,8 @@ pub(crate) enum ChatHit {
     DismissLive,
     /// 允许最前面的审批。
     Allow,
+    /// 审批卡片的「总是允许」（Codex 为「这次会话都允许」）。
+    AlwaysAllow,
     /// 拒绝最前面的审批。
     Deny,
 }
@@ -147,6 +152,10 @@ pub(crate) struct ChatState {
     pub models: Vec<ModelInfo>,
     /// `models` 是这次 Agent 给出的最新列表。
     pub models_fresh: bool,
+    /// 已经读出记下来的选择（第一次打开面板时读）。
+    pub saved_loaded: bool,
+    /// 这段对话的会话编号：会话停下后再提问时续上它。
+    pub session: Option<String>,
     /// Agent 说的现在的权限模式。
     pub agent_mode: Option<String>,
     /// Agent 说的现在的思考强度。
@@ -206,6 +215,8 @@ impl Default for ChatState {
             settings: std::collections::HashMap::new(),
             models: Vec::new(),
             models_fresh: false,
+            saved_loaded: false,
+            session: None,
             agent_mode: None,
             agent_effort: None,
             menu: None,
@@ -276,6 +287,7 @@ impl App {
         self.agent.chat.open = true;
         self.agent.chat.in_panel = true;
         self.reveal_aux_panel(dock);
+        self.load_agent_saved();
         self.warm_agent_chat();
         self.set_focus(Focus::AgentInput);
         self.relayout();
@@ -301,7 +313,20 @@ impl App {
         if !self.agent.chat.models_fresh {
             self.agent.chat.load_cached_models();
         }
-        self.start_agent_chat(None);
+        // 对话是空的：续上这个目录上一次的会话（没有时另起）。
+        let resume = if self.agent.chat.entries.is_empty() {
+            self.saved_agent_session()
+        } else {
+            None
+        };
+        self.start_agent_chat(resume.as_deref());
+    }
+
+    /// Agent 在哪个目录工作：打开的目录，没有时为当前目录。
+    pub(super) fn agent_cwd(&self) -> std::path::PathBuf {
+        (self.editor.root().map(std::path::Path::to_path_buf))
+            .or_else(|| std::env::current_dir().ok())
+            .unwrap_or_default()
     }
 
     /// 聊天标签正在显示。
@@ -349,6 +374,7 @@ impl App {
             return;
         }
         chat.backend = backend;
+        chat.session = None;
         chat.load_cached_models();
         chat.agent_mode = None;
         chat.agent_effort = None;
@@ -362,6 +388,7 @@ impl App {
                 t!("agent-chat-switched", agent = backend.name()),
             );
         }
+        self.save_agent_choices();
         if self.agent_chat_shown() {
             self.warm_agent_chat();
         }
@@ -372,12 +399,14 @@ impl App {
     fn new_agent_chat(&mut self) {
         let chat = &mut self.agent.chat;
         chat.stop();
+        chat.session = None;
         chat.entries.clear();
         chat.plan.clear();
         chat.agents.clear();
         chat.strip = None;
         chat.scroll = 0.0;
         chat.follow = true;
+        self.save_agent_session(None);
         self.request_redraw();
     }
 
@@ -438,8 +467,9 @@ impl App {
             ChatHit::Mention(index) => self.accept_agent_mention(index),
             ChatHit::Detach(index) => self.detach_agent(index),
             ChatHit::DismissLive => self.dismiss_agent_live(),
-            ChatHit::Allow => self.answer_agent_approval(true),
-            ChatHit::Deny => self.answer_agent_approval(false),
+            ChatHit::Allow => self.answer_agent_approval(Decision::Allow),
+            ChatHit::AlwaysAllow => self.answer_agent_approval(Decision::AllowAndRemember),
+            ChatHit::Deny => self.answer_agent_approval(Decision::Deny),
         }
         self.request_redraw();
     }
@@ -531,10 +561,13 @@ impl App {
                 let _ = proxy.send_event(UserEvent::Agent);
             }
         };
-        let cwd = (self.editor.root().map(std::path::Path::to_path_buf))
-            .or_else(|| std::env::current_dir().ok())
-            .unwrap_or_default();
+        let cwd = self.agent_cwd();
         let backend = self.agent.chat.backend;
+        // 对话还在（会话停下了）：续上同一个会话，Agent 才记得前面说过什么。
+        let continued = (!self.agent.chat.entries.is_empty())
+            .then(|| self.agent.chat.session.clone())
+            .flatten();
+        let resume = resume.or(continued.as_deref());
         let settings = self.agent.chat.settings();
         match Chat::start(backend, &cwd, &settings, resume, wake) {
             Ok(chat) => {
@@ -614,8 +647,21 @@ impl App {
             Event::Plan(plan) => chat.set_plan(plan),
             Event::SubAgent { id, title, done } => chat.agent_run(id, title, done),
             Event::Sessions(list) => self.agent_sessions_listed(list),
-            Event::History(past) => chat.restore(past),
+            // 对话还在时续上的会话：消息已经在对话里了。
+            Event::History(past) if chat.entries.is_empty() => chat.restore(past),
+            Event::History(_) => {}
+            Event::Session(id) => {
+                chat.session = Some(id.clone());
+                let backend = chat.backend;
+                self.save_agent_session(Some((backend, id)));
+            }
             Event::Exited(error) => {
+                // 还没建立会话就退出了（例如要续上的会话已经不在）：忘掉记下的会话，免得每次打开
+                // 面板都续不上。
+                if chat.session.is_none() {
+                    self.save_agent_session(None);
+                }
+                let chat = &mut self.agent.chat;
                 let agent = chat.backend.name();
                 chat.stop();
                 let error = error.unwrap_or_default();
@@ -639,22 +685,21 @@ impl App {
     }
 
     /// 答复最前面的审批。
-    fn answer_agent_approval(&mut self, accept: bool) {
+    fn answer_agent_approval(&mut self, decision: Decision) {
         let chat = &mut self.agent.chat;
         let Some(approval) = chat.approvals.pop_front() else {
             return;
         };
         if let Some(session) = &chat.chat {
-            session.approve(&approval.id, accept);
+            session.approve(&approval.id, decision);
         }
-        let (what, result) = (
-            approval_text(&approval.what),
-            if accept {
-                t!("agent-chat-allowed")
-            } else {
-                t!("agent-chat-declined")
-            },
-        );
+        let result = match (decision, approval.remember) {
+            (Decision::Deny, _) => t!("agent-chat-declined"),
+            (Decision::AllowAndRemember, Remember::Session) => t!("agent-chat-allowed-session"),
+            (Decision::AllowAndRemember, _) => t!("agent-chat-allowed-always"),
+            (Decision::Allow, _) => t!("agent-chat-allowed"),
+        };
+        let what = approval_text(&approval.what);
         // 允许改的文件改完以后另有工具块，这里只记一句。
         chat.push(EntryKind::Note, format!("{what} · {result}"));
     }

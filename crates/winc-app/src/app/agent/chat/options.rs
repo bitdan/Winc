@@ -430,6 +430,7 @@ impl App {
         if let Some(session) = &chat.chat {
             session.configure(&settings);
         }
+        self.save_agent_choices();
         self.request_redraw();
     }
 
