@@ -893,8 +893,8 @@ pub const DIALOG_W: f32 = 460.0;
 /// 输入框、分支菜单、位置的高度，与提交信息框、侧栏搜索框相同
 /// （一行文字 20，上下各留 2）。
 pub const DIALOG_FIELD_H: f32 = 24.0;
-/// 左边名称列的宽度：名称都是两个字（分支、基于、位置），右对齐。
-pub const DIALOG_LABEL_W: f32 = 40.0;
+/// 左边名称列的宽度，名称右对齐：容纳英文名称中最长的 `Based On`，名称左缘与标题对齐。
+pub const DIALOG_LABEL_W: f32 = 64.0;
 /// 名称列和框之间的距离。
 pub const DIALOG_LABEL_GAP: f32 = 12.0;
 /// 框内文字到框左右边缘的距离，与提交信息框相同。

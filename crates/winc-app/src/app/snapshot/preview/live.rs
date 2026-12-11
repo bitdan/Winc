@@ -148,3 +148,40 @@ fn moving_back_before_the_parse_keeps_the_caret_block() {
     assert!(starts.contains(&text.find("丙").unwrap()), "{starts:?}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// 可编辑的预览停在长文档开头时，切到其他标签再切回，图片重新加载后预览仍停在开头。
+///
+/// 光标停在上次的位置，在屏幕外且不显示，不作为滚动的基准。
+#[test]
+fn switching_tabs_keeps_the_preview_at_the_top() {
+    let dir = sample_folder("md-switch-tabs");
+    let path = dir.join("LONG.md");
+    let text: String = (0..120)
+        .map(|i| format!("## 第 {i} 节\n\n![图](pic.svg)\n\n第 {i} 段的正文。\n\n"))
+        .collect();
+    std::fs::write(&path, text).unwrap();
+    let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="400" height="300"></svg>"#;
+    std::fs::write(dir.join("pic.svg"), svg).unwrap();
+    let code = dir.join("main.py");
+    std::fs::write(&code, "print(1)\n").unwrap();
+    let mut app = app_with(&dir, false);
+    app.editor.preview_defaults[winc_editor::PreviewKind::Markdown as usize] = PreviewMode::Preview;
+    // 第 50 节正文中的位置。
+    app.state
+        .set_place(&path, |place| place.text = Some((304, 2, 280)));
+    app.open_path(&path);
+    settle(&mut app);
+    let markdown = app.editor.active().unwrap().id;
+    assert!(!app.live_caret_shown());
+    assert_eq!(app.preview.markdown.scroll(), 0.0);
+
+    // 切走时预览释放排版和图片，切回后重新排版并加载图片。
+    app.open_path(&code);
+    app.prepare_frame();
+    paint(&mut app);
+    app.activate_tab(app.editor.index_of(markdown).unwrap());
+    app.prepare_frame();
+    settle(&mut app);
+    assert_eq!(app.preview.markdown.scroll(), 0.0);
+    let _ = std::fs::remove_dir_all(&dir);
+}

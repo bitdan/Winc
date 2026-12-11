@@ -401,8 +401,18 @@ pub(crate) fn old_caret(
     if clicked == Some(source) && !app.scroll.keyed {
         return None;
     }
-    old.caret_point(source)
-        .map(|(_, y, _)| (source, y - old.pad))
+    // 只有显示着且在屏幕内的光标才作为基准：光标不显示（尚未开始编辑，可能停在上次的位置）或
+    // 在屏幕外时，以它为基准会使上方图片加载后增加的高度推动视口，停在文首阅读时尤其明显。
+    if !app.live_caret_shown() {
+        return None;
+    }
+    let (_, y, h) = old.caret_point(source)?;
+    let md = &app.preview.markdown;
+    let top = md.scroll();
+    if y + h < top || y > top + md.area.h {
+        return None;
+    }
+    Some((source, y - old.pad))
 }
 
 /// 重排后光标所在的那一行在屏幕上不动：光标换了叶子块时，上面的块从原文换回排版（或反过来），

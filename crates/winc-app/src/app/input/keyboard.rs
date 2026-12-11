@@ -439,6 +439,8 @@ impl App {
                 self.status.message = None;
                 self.status.until = None;
                 self.pending_chord = Some(PendingChord::new(stroke, self.focus));
+                // 第二段可能在下一帧之前到来，立即停用输入法（见 `update_ime_area`）。
+                self.update_ime_area();
                 self.request_redraw();
                 true
             }
