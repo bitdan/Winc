@@ -727,6 +727,9 @@ impl App {
         if self.pointer.drag == Drag::MarkdownBlock {
             return self.markdown_drag_autoscrolling();
         }
+        if self.pointer.drag == Drag::AgentText {
+            return self.agent_drag_autoscrolling();
+        }
         if self.diff_drag_autoscrolling() {
             return true;
         }

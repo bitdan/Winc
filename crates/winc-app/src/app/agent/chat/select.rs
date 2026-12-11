@@ -72,6 +72,9 @@ pub(crate) fn chars_in(
     (s < e).then_some((s, e))
 }
 
+/// 自动滚动按这么高的一行算速度（与滚轮一格三行的行高相同）。
+const SCROLL_LINE: f32 = 20.0;
+
 /// 字的类别：连着的同类字算一个词（双击选词用）。
 fn class(c: char) -> u8 {
     if c.is_whitespace() {
@@ -128,14 +131,41 @@ impl App {
         true
     }
 
-    /// 拖着选到 (`x`, `y`)。
+    /// 拖着选到 (`x`, `y`)；拖出对话区上下边缘时按超出的距离和经过的时间滚动。
     pub(in crate::app) fn drag_agent_text(&mut self, x: f32, y: f32) {
+        let area = self.agent.chat.transcript;
+        let outside = if y < area.y {
+            y - area.y
+        } else if y > area.bottom() {
+            y - area.bottom()
+        } else {
+            0.0
+        };
+        if outside == 0.0 {
+            self.pointer.drag_scrolled_at = None;
+        } else {
+            let step = self.drag_scroll_lines(outside.abs() / SCROLL_LINE) * SCROLL_LINE;
+            let chat = &mut self.agent.chat;
+            // 滚到底的上限在绘制时夹住；往上拖时不再跟着新内容走。
+            chat.scroll = (chat.scroll + step.copysign(outside)).max(0.0);
+            if outside < 0.0 {
+                chat.follow = false;
+            }
+        }
         if let (Some((anchor, _)), Some(head)) =
             (self.agent.chat.sel, self.agent_text_at(x, y, true))
         {
             self.agent.chat.sel = Some((anchor, head));
             self.request_redraw();
         }
+    }
+
+    /// 拖选停在对话区上下边缘以外、那个方向还能滚：每帧接着滚。
+    pub(in crate::app) fn agent_drag_autoscrolling(&self) -> bool {
+        let chat = &self.agent.chat;
+        let y = self.pointer.mouse.1;
+        (y < chat.transcript.y && chat.scroll > 0.0)
+            || (y > chat.transcript.bottom() && !chat.follow)
     }
 
     /// `at` 所在的词。
