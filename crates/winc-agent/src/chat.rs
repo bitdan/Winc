@@ -224,12 +224,84 @@ pub enum Event {
     Error(String),
     /// Agent 的进程退出了；带标准错误的最后一行。
     Exited(Option<String>),
+    /// Agent 的计划（待办清单）：每次给出完整的一份。
+    Plan(Vec<PlanStep>),
+    /// 子代理开始或结束：`done` 为 `None` 时还在跑，否则是否成功。
+    SubAgent {
+        /// 编号，开始和结束对得上。
+        id: String,
+        /// 交给它的事。
+        title: String,
+        /// 结束时是否成功。
+        done: Option<bool>,
+    },
+    /// 这个目录下的历史会话，新的在前；见 [`Chat::list_sessions`]。
+    Sessions(Vec<SessionInfo>),
+    /// 续上的会话里已有的消息，见 [`Chat::start`] 的 `resume`。
+    History(Vec<Past>),
+}
+
+/// 计划里的一步。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlanStep {
+    /// 要做的事。
+    pub text: String,
+    /// 进行到哪了。
+    pub status: StepStatus,
+}
+
+/// 计划里一步的状态。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StepStatus {
+    /// 还没做。
+    Pending,
+    /// 正在做。
+    Active,
+    /// 做完了。
+    Done,
+}
+
+impl StepStatus {
+    /// Claude（`pending`、`in_progress`、`completed`）和 Codex（`inProgress`）的写法。
+    pub(crate) fn parse(text: &str) -> Self {
+        match text {
+            "in_progress" | "inProgress" => StepStatus::Active,
+            "completed" => StepStatus::Done,
+            _ => StepStatus::Pending,
+        }
+    }
+}
+
+/// 一个历史会话。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionInfo {
+    /// 续上它时交给 Agent 的编号。
+    pub id: String,
+    /// 标题：通常是第一个问题。
+    pub title: String,
+    /// 最后改动的时间（Unix 秒）。
+    pub updated: u64,
+}
+
+/// 续上的会话里已有的一条消息。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Past {
+    /// 用户的提问。
+    User(String),
+    /// Agent 的回答。
+    Assistant(String),
+    /// 用过的工具或运行过的命令：一句说明。
+    Step(String),
 }
 
 /// 一种 Agent 的协议：不碰进程，便于测试。每个方法返回要发给 Agent 的若干行。
 pub(crate) trait Protocol: Send {
-    /// 启动后马上要发的消息（握手、建立会话）。
-    fn opening(&mut self, cwd: &Path) -> Vec<String>;
+    /// 启动后马上要发的消息（握手、建立会话）；`resume` 是要续上的会话。
+    fn opening(&mut self, cwd: &Path, resume: Option<&str>) -> Vec<String>;
+    /// 列出目录 `cwd` 下的历史会话；不经 Agent 进程的（Claude 读文件）返回空。
+    fn sessions(&mut self, _cwd: &Path) -> Vec<String> {
+        Vec::new()
+    }
     /// 提问。
     fn ask(&mut self, input: Vec<Input>) -> Vec<String>;
     /// 打断正在进行的一轮。
@@ -257,6 +329,10 @@ pub struct Chat {
     child: Child,
     shared: Arc<Shared>,
     events: Receiver<Event>,
+    /// 不经 Agent 进程的事件（读历史会话）从这里送出。
+    tx: Sender<Event>,
+    wake: Arc<dyn Fn() + Send + Sync>,
+    cwd: PathBuf,
 }
 
 impl std::fmt::Debug for Chat {
@@ -297,7 +373,8 @@ impl Shared {
 }
 
 impl Chat {
-    /// 在目录 `cwd` 启动 `backend` 并建立会话。有新事件时调用 `wake`。
+    /// 在目录 `cwd` 启动 `backend` 并建立会话；`resume` 是要续上的历史会话（[`SessionInfo::id`]），
+    /// 续上时先送出 [`Event::History`]。有新事件时调用 `wake`。
     ///
     /// # Errors
     ///
@@ -306,9 +383,14 @@ impl Chat {
         backend: Backend,
         cwd: &Path,
         settings: &Settings,
+        resume: Option<&str>,
         wake: impl Fn() + Send + Sync + 'static,
     ) -> io::Result<Self> {
-        let mut command = program_command(backend.program(), backend.args());
+        let mut args: Vec<&str> = backend.args().to_vec();
+        if let (Backend::Claude, Some(id)) = (backend, resume) {
+            args.extend(["--resume", id]);
+        }
+        let mut command = program_command(backend.program(), &args);
         // 从 Claude Code 里启动的 Winc 带着这些变量：`claude` 看到会以为自己嵌在另一个会话里。
         for name in ["CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT"] {
             command.env_remove(name);
@@ -329,7 +411,7 @@ impl Chat {
             protocol: Mutex::new(backend.protocol()),
             stdin: Mutex::new(Some(stdin)),
         });
-        let mut opening = shared.protocol().opening(cwd);
+        let mut opening = shared.protocol().opening(cwd, resume);
         opening.extend(shared.protocol().configure(settings));
         shared.send(opening);
 
@@ -346,17 +428,44 @@ impl Chat {
             })?;
 
         let (tx, events) = mpsc::channel();
-        let reader = shared.clone();
         let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(wake);
+        // Claude 续上的会话：已有的消息从会话文件读出来。
+        if let (Backend::Claude, Some(id)) = (backend, resume) {
+            let past = crate::claude::history(cwd, id);
+            if !past.is_empty() {
+                let _ = tx.send(Event::History(past));
+            }
+        }
+        let reader = shared.clone();
+        let (out, waker) = (tx.clone(), wake.clone());
         thread::Builder::new()
             .name(format!("{}-stdout", backend.program()))
-            .spawn(move || read(stdout, &reader, &tx, &*wake, &last_error))?;
+            .spawn(move || read(stdout, &reader, &out, &*waker, &last_error))?;
         Ok(Self {
             backend,
             child,
             shared,
             events,
+            tx,
+            wake,
+            cwd: cwd.to_path_buf(),
         })
+    }
+
+    /// 列出这个目录下的历史会话，结果以 [`Event::Sessions`] 送出。
+    pub fn list_sessions(&self) {
+        let send = self.shared.protocol().sessions(&self.cwd);
+        if self.backend != Backend::Claude {
+            self.shared.send(send);
+            return;
+        }
+        let (tx, wake, cwd) = (self.tx.clone(), self.wake.clone(), self.cwd.clone());
+        let _ = thread::Builder::new()
+            .name("claude-sessions".into())
+            .spawn(move || {
+                let _ = tx.send(Event::Sessions(crate::claude::sessions(&cwd)));
+                wake();
+            });
     }
 
     /// 对话的 Agent。

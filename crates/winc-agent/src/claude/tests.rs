@@ -7,7 +7,7 @@ fn session() -> Session {
 #[test]
 fn a_question_is_one_user_line() {
     let mut s = session();
-    let opening = s.opening(Path::new("F:/w"));
+    let opening = s.opening(Path::new("F:/w"), None);
     assert_eq!(opening.len(), 1);
     assert!(opening[0].contains(r#""subtype":"initialize""#));
     let sent = s.ask(vec![
@@ -215,4 +215,95 @@ fn settings_and_the_model_list_use_control_requests() {
         r#"{"type":"control_response","response":{"subtype":"error","request_id":"winc-3","error":"bad model"}}"#,
     );
     assert_eq!(failed.events, vec![Event::Error("bad model".into())]);
+}
+
+#[test]
+fn todos_tasks_and_sub_agents_become_plan_and_agent_events() {
+    use crate::chat::{PlanStep, StepStatus};
+    let mut s = Session::default();
+    let todo = r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"t1","name":"TodoWrite","input":{"todos":[{"content":"读代码","status":"completed"},{"content":"改代码","status":"in_progress"}]}}]}}"#;
+    let events = s.handle(todo).events;
+    assert_eq!(
+        events,
+        vec![Event::Plan(vec![
+            PlanStep {
+                text: "读代码".into(),
+                status: StepStatus::Done
+            },
+            PlanStep {
+                text: "改代码".into(),
+                status: StepStatus::Active
+            },
+        ])]
+    );
+    // TaskCreate 依次编号，TaskUpdate 按编号改。
+    let create = |id: &str, subject: &str| {
+        format!(
+            r#"{{"type":"assistant","message":{{"content":[{{"type":"tool_use","id":"{id}","name":"TaskCreate","input":{{"subject":"{subject}"}}}}]}}}}"#
+        )
+    };
+    s.handle(&create("c1", "一"));
+    s.handle(&create("c2", "二"));
+    let update = r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"u1","name":"TaskUpdate","input":{"taskId":"2","status":"completed"}}]}}"#;
+    let Event::Plan(plan) = &s.handle(update).events[0] else {
+        panic!("plan");
+    };
+    assert_eq!(plan.len(), 2);
+    assert_eq!(plan[1].status, StepStatus::Done);
+    assert_eq!(plan[0].status, StepStatus::Pending);
+    // 子代理：调用时开始，结果来时结束。
+    let agent = r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"a1","name":"Agent","input":{"description":"查调用方","prompt":"…"}}]}}"#;
+    assert_eq!(
+        s.handle(agent).events,
+        vec![Event::SubAgent {
+            id: "a1".into(),
+            title: "查调用方".into(),
+            done: None
+        }]
+    );
+    let result = r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"a1","content":"找到了"}]}}"#;
+    let events = s.handle(result).events;
+    assert_eq!(
+        events[0],
+        Event::SubAgent {
+            id: "a1".into(),
+            title: "查调用方".into(),
+            done: Some(true)
+        }
+    );
+}
+
+#[test]
+fn user_text_skips_tool_results_meta_and_command_output() {
+    let user = |content: &str| {
+        Json::parse(&format!(
+            r#"{{"type":"user","message":{{"content":{content}}}}}"#
+        ))
+        .unwrap()
+    };
+    assert_eq!(user_text(&user(r#""你好""#)).as_deref(), Some("你好"));
+    assert_eq!(
+        user_text(&user(r#"[{"type":"text","text":"看看"}]"#)).as_deref(),
+        Some("看看")
+    );
+    assert_eq!(
+        user_text(&user(r#"[{"type":"tool_result","content":"x"}]"#)),
+        None
+    );
+    assert_eq!(
+        user_text(&user(r#""<command-name>/clear</command-name>""#)),
+        None
+    );
+}
+
+#[test]
+#[ignore = "读本机的 Claude Code 会话文件"]
+fn lists_this_machines_sessions() {
+    let list = sessions(Path::new("F:\\project\\Winc"));
+    assert!(!list.is_empty());
+    for s in list.iter().take(5) {
+        println!("{} {} {}", s.updated, s.id, s.title);
+    }
+    let past = history(Path::new("F:\\project\\Winc"), &list[0].id);
+    println!("history items: {}", past.len());
 }

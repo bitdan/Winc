@@ -10,18 +10,28 @@
 //!   `control_request`（`subtype` 为 `can_use_tool`），本端答 `control_response`（`allow` 带原样的
 //!   参数，或 `deny`）。
 //!
+//! 计划：Claude 用 `TodoWrite`（每次给出完整的清单），或者 `TaskCreate`、`TaskUpdate`（逐条加、改，
+//! 编号从 1 起依次给）记待办，本端从工具的参数整理出 [`Event::Plan`]。子代理是 `Agent`（旧名
+//! `Task`）工具，从调用到结果算它在跑。
+//!
+//! 历史会话：Claude Code 把每个会话记在 `~/.claude/projects/<目录>/<会话编号>.jsonl`（目录名是工作
+//! 目录里字母、数字以外的字符都换成 `-`），续上时加 `--resume <会话编号>` 启动；已有的消息本端从这个
+//! 文件读出来。
+//!
 //! 设置：启动时发 `initialize` 控制请求，答复里有能选的模型（各自支持的思考强度）和现在的权限
 //! 模式；`set_model`、`set_permission_mode` 随时可改；思考强度经 `apply_flag_settings` 的
 //! `effortLevel` 改（Claude 对它不做校验，改了是否生效看不出来）。没选的项用 Claude Code 自己的
 //! 设置（`~/.claude/settings.json` 等），允许规则也是。
 
 use std::collections::HashMap;
-use std::path::Path;
+use std::io::{BufRead, BufReader};
+use std::path::{Path, PathBuf};
 
 use winc_config::Json;
 
 use crate::chat::{
-    Approval, ApprovalKind, Event, FileChange, Handled, Input, ModelInfo, Protocol, Settings,
+    Approval, ApprovalKind, Event, FileChange, Handled, Input, ModelInfo, Past, PlanStep, Protocol,
+    SessionInfo, Settings, StepStatus,
 };
 
 /// `claude` 的参数。
@@ -59,6 +69,8 @@ pub(crate) struct Session {
     asked: HashMap<String, Json>,
     /// 正在输出的内容块是文字。
     in_text: bool,
+    /// `TaskCreate` 记下的待办：编号和这一步。
+    tasks: Vec<(String, PlanStep)>,
 }
 
 impl Session {
@@ -122,7 +134,7 @@ fn answered(response: Option<&Json>, out: &mut Handled) {
 }
 
 impl Protocol for Session {
-    fn opening(&mut self, _cwd: &Path) -> Vec<String> {
+    fn opening(&mut self, _cwd: &Path, _resume: Option<&str>) -> Vec<String> {
         // 会话建立的 `system/init` 随第一次提问到来；控制请求不用等它。
         let request = Json::object([("subtype", Json::String("initialize".into()))]);
         vec![self.control_request(INIT_ID, request)]
@@ -226,8 +238,16 @@ impl Protocol for Session {
                     if field(block, "type") == "tool_use" {
                         let input = block.get("input").cloned().unwrap_or(Json::Null);
                         let name = field(block, "name").to_owned();
-                        self.tools
-                            .insert(field(block, "id").to_owned(), (name, input));
+                        let id = field(block, "id").to_owned();
+                        self.planned(&name, &input, &mut out);
+                        if is_agent(&name) {
+                            out.events.push(Event::SubAgent {
+                                id: id.clone(),
+                                title: field(&input, "description").to_owned(),
+                                done: None,
+                            });
+                        }
+                        self.tools.insert(id, (name, input));
                     }
                 }
             }
@@ -237,8 +257,16 @@ impl Protocol for Session {
                 for block in blocks(&message) {
                     if field(block, "type") == "tool_result" {
                         let failed = block.get("is_error").and_then(Json::as_bool) == Some(true);
-                        let tool = self.tools.remove(field(block, "tool_use_id"));
+                        let id = field(block, "tool_use_id");
+                        let tool = self.tools.remove(id);
                         if let Some((name, input)) = tool {
+                            if is_agent(&name) {
+                                out.events.push(Event::SubAgent {
+                                    id: id.to_owned(),
+                                    title: field(&input, "description").to_owned(),
+                                    done: Some(!failed),
+                                });
+                            }
                             let output = result_text(block.get("content"));
                             let done = Done {
                                 ok: !failed,
@@ -272,6 +300,52 @@ impl Protocol for Session {
 }
 
 impl Session {
+    /// 记待办的工具：整理出现在的计划。
+    fn planned(&mut self, name: &str, input: &Json, out: &mut Handled) {
+        let step = |text: &str, status: &str| PlanStep {
+            text: text.to_owned(),
+            status: StepStatus::parse(status),
+        };
+        match name {
+            "TodoWrite" => {
+                let todos = input.get("todos").and_then(Json::as_array).unwrap_or(&[]);
+                let plan = (todos.iter())
+                    .map(|t| step(field(t, "content"), field(t, "status")))
+                    .collect();
+                out.events.push(Event::Plan(plan));
+            }
+            "TaskCreate" => {
+                let id = (self.tasks.len() + 1).to_string();
+                self.tasks
+                    .push((id, step(field(input, "subject"), "pending")));
+                out.events.push(Event::Plan(self.plan()));
+            }
+            "TaskUpdate" => {
+                let id = match input.get("taskId") {
+                    Some(Json::Number(n)) => format!("{n}"),
+                    other => other.and_then(Json::as_str).unwrap_or("").to_owned(),
+                };
+                let status = field(input, "status");
+                if status == "deleted" {
+                    self.tasks.retain(|(t, _)| *t != id);
+                } else if let Some((_, task)) = self.tasks.iter_mut().find(|(t, _)| *t == id) {
+                    if !status.is_empty() {
+                        task.status = StepStatus::parse(status);
+                    }
+                    if let Some(subject) = input.get("subject").and_then(Json::as_str) {
+                        task.text = subject.to_owned();
+                    }
+                }
+                out.events.push(Event::Plan(self.plan()));
+            }
+            _ => {}
+        }
+    }
+
+    fn plan(&self) -> Vec<PlanStep> {
+        self.tasks.iter().map(|(_, step)| step.clone()).collect()
+    }
+
     fn stream(&mut self, event: &Json, out: &mut Handled) {
         match field(event, "type") {
             "content_block_start" => {
@@ -321,6 +395,137 @@ impl Session {
         }
         out.events.push(Event::Approval(Approval { id, what }));
     }
+}
+
+/// 子代理的工具。
+fn is_agent(name: &str) -> bool {
+    matches!(name, "Agent" | "Task")
+}
+
+/// Claude Code 记会话的目录：`<配置目录>/projects/<工作目录，字母、数字以外换成 ->`。
+fn project_dir(cwd: &Path) -> Option<PathBuf> {
+    let config = crate::lock::lock_dir()?.parent()?.to_path_buf();
+    let name: String = (cwd.to_string_lossy().chars())
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect();
+    Some(config.join("projects").join(name))
+}
+
+/// 历史会话最多列这么多个。
+const SESSION_LIMIT: usize = 50;
+/// 找标题时每个会话文件最多读这么多行。
+const TITLE_SCAN: usize = 2000;
+
+/// 目录 `cwd` 下的历史会话，新的在前。没有提问过的（只有元数据的）不算。
+pub(crate) fn sessions(cwd: &Path) -> Vec<SessionInfo> {
+    let Some(entries) = project_dir(cwd).and_then(|d| std::fs::read_dir(d).ok()) else {
+        return Vec::new();
+    };
+    let mut files: Vec<(u64, PathBuf)> = entries
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|x| x == "jsonl"))
+        .map(|p| {
+            let updated = (std::fs::metadata(&p).and_then(|m| m.modified()).ok())
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map_or(0, |d| d.as_secs());
+            (updated, p)
+        })
+        .collect();
+    files.sort_by_key(|f| std::cmp::Reverse(f.0));
+    let mut out = Vec::new();
+    for (updated, path) in files {
+        if out.len() >= SESSION_LIMIT {
+            break;
+        }
+        let Some(id) = path.file_stem().map(|s| s.to_string_lossy().into_owned()) else {
+            continue;
+        };
+        let Ok(file) = std::fs::File::open(&path) else {
+            continue;
+        };
+        let title = (BufReader::new(file).lines().map_while(Result::ok))
+            .take(TITLE_SCAN)
+            .find_map(|line| Json::parse(&line).and_then(|m| user_text(&m)));
+        if let Some(title) = title {
+            let title = title
+                .lines()
+                .next()
+                .unwrap_or("")
+                .chars()
+                .take(80)
+                .collect();
+            out.push(SessionInfo { id, title, updated });
+        }
+    }
+    out
+}
+
+/// 会话 `id` 里已有的消息：提问、回答的文字和用过的工具。
+pub(crate) fn history(cwd: &Path, id: &str) -> Vec<Past> {
+    let path = project_dir(cwd).map(|d| d.join(format!("{id}.jsonl")));
+    let Some(file) = path.and_then(|p| std::fs::File::open(p).ok()) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for line in BufReader::new(file).lines().map_while(Result::ok) {
+        let Some(message) = Json::parse(&line) else {
+            continue;
+        };
+        if message.get("isSidechain").and_then(Json::as_bool) == Some(true) {
+            continue;
+        }
+        match field(&message, "type") {
+            "user" => {
+                if let Some(text) = user_text(&message) {
+                    out.push(Past::User(text));
+                }
+            }
+            "assistant" => {
+                for block in blocks(&message) {
+                    match field(block, "type") {
+                        "text" if !field(block, "text").trim().is_empty() => {
+                            out.push(Past::Assistant(field(block, "text").to_owned()));
+                        }
+                        "tool_use" => {
+                            let name = field(block, "name");
+                            let input = block.get("input").unwrap_or(&Json::Null);
+                            let text = match name {
+                                "Bash" | "PowerShell" => format!("$ {}", field(input, "command")),
+                                _ => format!("{name} {}", detail(name, input)),
+                            };
+                            out.push(Past::Step(text.trim_end().to_owned()));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// 会话文件里一条用户自己的提问的文字；工具结果、元数据和命令输出（以 `<` 开头的）不算。
+fn user_text(message: &Json) -> Option<String> {
+    if field(message, "type") != "user"
+        || message.get("isMeta").and_then(Json::as_bool) == Some(true)
+    {
+        return None;
+    }
+    let content = message.get("message").and_then(|m| m.get("content"))?;
+    let text = match content {
+        Json::String(text) => text.clone(),
+        Json::Array(parts) => parts
+            .iter()
+            .filter(|p| field(p, "type") == "text")
+            .map(|p| field(p, "text"))
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => return None,
+    };
+    let text = text.trim();
+    (!text.is_empty() && !text.starts_with('<')).then(|| text.to_owned())
 }
 
 fn field<'a>(json: &'a Json, key: &str) -> &'a str {

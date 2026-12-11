@@ -12,6 +12,9 @@
 //! - 服务端请求（要本端答复）：`item/commandExecution/requestApproval`、
 //!   `item/fileChange/requestApproval`。其余服务端请求一律答复「不支持」，免得对方一直等。
 //!
+//! 计划：`turn/plan/updated` 通知每次给出完整的计划。历史会话：`thread/list`（按工作目录筛）列出，
+//! 续上时用 `thread/resume` 代替 `thread/start`，答复里的 `thread.turns` 是已有的消息。
+//!
 //! 设置：启动时请求 `model/list` 列出模型（各自支持的思考强度）；选了模型、思考强度、权限模式时
 //! 每次 `turn/start` 都带上（`model`、`effort`、`approvalPolicy`、`sandboxPolicy`），没选的项用
 //! Codex 自己的配置（`~/.codex/config.toml`）。
@@ -24,7 +27,8 @@ use std::path::Path;
 use winc_config::Json;
 
 use crate::chat::{
-    Approval, ApprovalKind, Event, FileChange, Handled, Input, ModelInfo, Protocol, Settings,
+    Approval, ApprovalKind, Event, FileChange, Handled, Input, ModelInfo, Past, PlanStep, Protocol,
+    SessionInfo, Settings, StepStatus,
 };
 
 /// 本端发出、还在等答复的请求。
@@ -34,6 +38,7 @@ enum Pending {
     ThreadStart,
     TurnStart,
     Models,
+    Sessions,
     Other,
 }
 
@@ -66,24 +71,41 @@ impl Session {
     }
 
     /// 启动时发出的消息：握手，接着建立会话。
-    pub(crate) fn opening(&mut self, cwd: &Path) -> Vec<String> {
+    pub(crate) fn opening(&mut self, cwd: &Path, resume: Option<&str>) -> Vec<String> {
         let info = Json::object([
             ("name", Json::String("winc".into())),
             ("title", Json::String("Winc".into())),
             ("version", Json::String(env!("CARGO_PKG_VERSION").into())),
         ]);
         let init = Json::object([("clientInfo", info), ("capabilities", Json::Null)]);
-        let cwd = Json::object([("cwd", Json::String(cwd.display().to_string()))]);
+        let initialize = self.request("initialize", init, Pending::Initialize);
+        let cwd = ("cwd", Json::String(cwd.display().to_string()));
+        let thread = match resume {
+            Some(id) => {
+                let params = Json::object([("threadId", Json::String(id.to_owned())), cwd]);
+                self.request("thread/resume", params, Pending::ThreadStart)
+            }
+            None => self.request("thread/start", Json::object([cwd]), Pending::ThreadStart),
+        };
         vec![
-            self.request("initialize", init, Pending::Initialize),
+            initialize,
             Json::object([("method", Json::String("initialized".into()))]).compact(),
-            self.request("thread/start", cwd, Pending::ThreadStart),
+            thread,
             self.request(
                 "model/list",
                 Json::object(Vec::<(&str, Json)>::new()),
                 Pending::Models,
             ),
         ]
+    }
+
+    /// 列出目录 `cwd` 下的历史会话。
+    pub(crate) fn sessions(&mut self, cwd: &Path) -> Vec<String> {
+        let params = Json::object([
+            ("cwd", Json::String(cwd.display().to_string())),
+            ("limit", Json::Number(SESSION_LIMIT as f64)),
+        ]);
+        vec![self.request("thread/list", params, Pending::Sessions)]
     }
 
     /// 提问：会话已建立时发出，否则排队。
@@ -176,6 +198,14 @@ impl Session {
                 if let Some(effort) = result.get("reasoningEffort").and_then(Json::as_str) {
                     out.events.push(Event::Effort(effort.to_owned()));
                 }
+                // 续上的会话：已有的消息。
+                let turns = (result.get("thread").and_then(|t| t.get("turns")))
+                    .and_then(Json::as_array)
+                    .unwrap_or(&[]);
+                let past = history(turns);
+                if !past.is_empty() {
+                    out.events.push(Event::History(past));
+                }
                 for input in std::mem::take(&mut self.queued) {
                     out.send.extend(self.ask(input));
                 }
@@ -185,6 +215,32 @@ impl Session {
                 if let Some(turn) = turn.and_then(Json::as_str) {
                     self.turn = Some(turn.to_owned());
                 }
+            }
+            Pending::Sessions => {
+                let threads = result.get("data").and_then(Json::as_array).unwrap_or(&[]);
+                let list = (threads.iter())
+                    .filter(|t| t.get("parentThreadId").is_none_or(|p| *p == Json::Null))
+                    .map(|t| {
+                        let text = |key: &str| t.get(key).and_then(Json::as_str).unwrap_or("");
+                        let title = match text("name") {
+                            "" => text("preview"),
+                            name => name,
+                        };
+                        SessionInfo {
+                            id: text("id").to_owned(),
+                            title: title
+                                .lines()
+                                .next()
+                                .unwrap_or("")
+                                .chars()
+                                .take(80)
+                                .collect(),
+                            updated: t.get("updatedAt").and_then(Json::as_number).unwrap_or(0.0)
+                                as u64,
+                        }
+                    })
+                    .collect();
+                out.events.push(Event::Sessions(list));
             }
             Pending::Initialize | Pending::Other => {}
         }
@@ -212,6 +268,22 @@ impl Session {
                     status: status.to_owned(),
                     error: error.and_then(Json::as_str).map(str::to_owned),
                 });
+            }
+            "turn/plan/updated" => {
+                let steps = params.get("plan").and_then(Json::as_array).unwrap_or(&[]);
+                let plan = (steps.iter())
+                    .map(|s| PlanStep {
+                        text: s
+                            .get("step")
+                            .and_then(Json::as_str)
+                            .unwrap_or("")
+                            .to_owned(),
+                        status: StepStatus::parse(
+                            s.get("status").and_then(Json::as_str).unwrap_or(""),
+                        ),
+                    })
+                    .collect();
+                out.events.push(Event::Plan(plan));
             }
             "item/started" => self.item(params, false, out),
             "item/completed" => self.item(params, true, out),
@@ -302,6 +374,41 @@ impl Session {
             what,
         }));
     }
+}
+
+/// 历史会话最多列这么多个。
+const SESSION_LIMIT: usize = 50;
+
+/// 续上的会话里已有的消息：各轮的提问、回答、命令和改的文件。
+fn history(turns: &[Json]) -> Vec<Past> {
+    let mut out = Vec::new();
+    for turn in turns {
+        for item in turn.get("items").and_then(Json::as_array).unwrap_or(&[]) {
+            let text = |key: &str| item.get(key).and_then(Json::as_str).unwrap_or("");
+            match text("type") {
+                "userMessage" => {
+                    let parts = item.get("content").and_then(Json::as_array).unwrap_or(&[]);
+                    let said: Vec<&str> = (parts.iter())
+                        .filter_map(|p| p.get("text").and_then(Json::as_str))
+                        .collect();
+                    if !said.is_empty() {
+                        out.push(Past::User(said.join("\n")));
+                    }
+                }
+                "agentMessage" if !text("text").trim().is_empty() => {
+                    out.push(Past::Assistant(text("text").to_owned()));
+                }
+                "commandExecution" => out.push(Past::Step(format!("$ {}", text("command")))),
+                "fileChange" => {
+                    for change in file_changes(item) {
+                        out.push(Past::Step(format!("{} {}", change.kind, change.path)));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    out
 }
 
 /// 审批的答复。
@@ -397,8 +504,12 @@ fn model_info(m: &Json) -> ModelInfo {
 }
 
 impl Protocol for Session {
-    fn opening(&mut self, cwd: &Path) -> Vec<String> {
-        Session::opening(self, cwd)
+    fn opening(&mut self, cwd: &Path, resume: Option<&str>) -> Vec<String> {
+        Session::opening(self, cwd, resume)
+    }
+
+    fn sessions(&mut self, cwd: &Path) -> Vec<String> {
+        Session::sessions(self, cwd)
     }
 
     fn ask(&mut self, input: Vec<Input>) -> Vec<String> {

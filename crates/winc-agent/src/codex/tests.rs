@@ -2,7 +2,7 @@ use super::*;
 
 fn opened() -> Session {
     let mut session = Session::default();
-    session.opening(Path::new("F:/w"));
+    session.opening(Path::new("F:/w"), None);
     session
 }
 
@@ -14,7 +14,7 @@ fn ready(session: &mut Session) -> Handled {
 #[test]
 fn opening_initializes_then_starts_a_thread() {
     let mut session = Session::default();
-    let sent = session.opening(Path::new("F:/w"));
+    let sent = session.opening(Path::new("F:/w"), None);
     assert_eq!(sent.len(), 4);
     assert!(sent[0].contains(r#""method":"initialize""#));
     assert!(sent[0].contains(r#""name":"winc""#));
@@ -180,6 +180,7 @@ fn codex_starts_and_opens_a_thread() {
         crate::chat::Backend::Codex,
         &dir,
         &Default::default(),
+        None,
         || {},
     )
     .expect("start codex");
@@ -226,4 +227,37 @@ fn models_are_listed_and_settings_go_with_each_turn() {
     assert!(turn.contains(r#""effort":"high""#));
     assert!(turn.contains(r#""approvalPolicy":"never""#));
     assert!(turn.contains(r#""type":"dangerFullAccess""#));
+}
+
+#[test]
+fn resuming_lists_history_and_plans_and_sessions_come_through() {
+    let mut session = Session::default();
+    let sent = session.opening(Path::new("F:/w"), Some("th1"));
+    assert!(sent[2].contains("\"thread/resume\"") && sent[2].contains("\"th1\""));
+    let reply = r#"{"id":2,"result":{"model":"gpt","thread":{"id":"th1","turns":[{"items":[{"type":"userMessage","content":[{"type":"text","text":"问"}]},{"type":"commandExecution","command":"ls"},{"type":"agentMessage","text":"答"}]}]}}}"#;
+    let events = session.handle(reply).events;
+    assert!(events.contains(&Event::History(vec![
+        Past::User("问".into()),
+        Past::Step("$ ls".into()),
+        Past::Assistant("答".into()),
+    ])));
+    let plan = r#"{"method":"turn/plan/updated","params":{"plan":[{"step":"a","status":"inProgress"},{"step":"b","status":"pending"}]}}"#;
+    let Event::Plan(steps) = &session.handle(plan).events[0] else {
+        panic!("plan");
+    };
+    assert_eq!(steps[0].status, StepStatus::Active);
+    let list = session.sessions(Path::new("F:/w"));
+    assert!(list[0].contains("\"thread/list\""));
+    let id = session.next_id;
+    let reply = format!(
+        r#"{{"id":{id},"result":{{"data":[{{"id":"x","preview":"第一行\n第二行","name":null,"updatedAt":5,"parentThreadId":null}},{{"id":"sub","preview":"子","updatedAt":6,"parentThreadId":"x"}}]}}}}"#
+    );
+    assert_eq!(
+        session.handle(&reply).events,
+        vec![Event::Sessions(vec![SessionInfo {
+            id: "x".into(),
+            title: "第一行".into(),
+            updated: 5
+        }])]
+    );
 }
