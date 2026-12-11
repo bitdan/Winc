@@ -227,7 +227,7 @@ impl App {
                     Some(root) => root.join(path),
                     None => PathBuf::from(path),
                 };
-                full.exists()
+                winc_backend::fs::exists(&full)
             })
             .map(str::to_owned)
             .collect()
@@ -236,18 +236,18 @@ impl App {
 
 /// 列出 `root` 下的目录 `dir` 里名字含有 `rest`（不分大小写）的项：文件夹在前，再按名字。
 fn list_dir(root: &Path, dir: &str, rest: &str) -> Vec<Candidate> {
-    let Ok(entries) = std::fs::read_dir(root.join(dir)) else {
+    let Ok(entries) = winc_backend::fs::read_dir(root.join(dir)) else {
         return Vec::new();
     };
     let needle = rest.to_lowercase();
     let mut out: Vec<Candidate> = entries
         .filter_map(Result::ok)
         .filter_map(|entry| {
-            let name = entry.file_name().to_string_lossy().into_owned();
+            let name = entry.name.to_string_lossy().into_owned();
             if name == ".git" || !name.to_lowercase().contains(&needle) {
                 return None;
             }
-            let is_dir = entry.file_type().ok()?.is_dir();
+            let is_dir = entry.kind.is_dir();
             let prefix = if dir.is_empty() {
                 String::new()
             } else {

@@ -166,7 +166,7 @@ impl App {
             let original = match &change.original {
                 Some(text) => Some(text.clone()),
                 // 只有差异：从现在的内容倒推（文件已经改完了）。
-                None => std::fs::read_to_string(&path)
+                None => winc_backend::fs::read_to_string(&path)
                     .ok()
                     .and_then(|now| unpatch(&now, &change.diff)),
             };
@@ -276,7 +276,7 @@ impl App {
         let open = (self.editor.documents.iter())
             .find(|doc| doc.path.as_deref() == Some(path))
             .and_then(|doc| doc.text().rope().map(ToString::to_string));
-        open.unwrap_or_else(|| std::fs::read_to_string(path).unwrap_or_default())
+        open.unwrap_or_else(|| winc_backend::fs::read_to_string(path).unwrap_or_default())
     }
 }
 
@@ -311,12 +311,12 @@ impl App {
             return false;
         };
         let result = if change.created {
-            match std::fs::remove_file(&change.path) {
+            match winc_backend::fs::remove_file(&change.path) {
                 Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
                 _ => Ok(()),
             }
         } else {
-            std::fs::write(&change.path, original)
+            winc_backend::fs::write(&change.path, original)
         };
         // 打开着的文档由文件监视重新读取；有未保存的修改时照常提示冲突。
         match result {

@@ -382,7 +382,7 @@ impl App {
                 .map(ToString::to_string)
                 .unwrap_or_default(),
             // 新文件还不存在：左侧为空。
-            None => std::fs::read_to_string(old_path).unwrap_or_default(),
+            None => winc_backend::fs::read_to_string(old_path).unwrap_or_default(),
         };
         if (old_text.len().max(contents.len()) as u64) > winc_editor::LARGE_FILE {
             return Err(t!("agent-diff-too-large", name = name.as_str()));

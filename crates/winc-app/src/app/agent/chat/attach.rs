@@ -44,7 +44,7 @@ impl App {
                     format!("{name}:{first}–{last}")
                 }
             }
-            Attachment::File(path) if path.is_dir() => {
+            Attachment::File(path) if winc_backend::fs::is_dir(path) => {
                 format!("{}/", self.agent_display_path(path))
             }
             Attachment::File(path) | Attachment::Image(path) => {
@@ -206,7 +206,7 @@ pub(super) fn compose(
         match attachment {
             Attachment::File(path) => {
                 let mut shown = app.agent_display_path(path);
-                if path.is_dir() {
+                if winc_backend::fs::is_dir(path) {
                     shown.push('/');
                 }
                 if !files.contains(&shown) {
