@@ -140,6 +140,8 @@ pub enum MenuCommand {
     CopyPath,
     /// 加进 Agent 对话的附件，见 `crate::app::agent::chat`。
     AttachToAgent,
+    /// 把 Agent 对话里选中的字作为引用放进输入框。
+    QuoteToAgent,
     CopyRelativePath,
     CopyFileName,
     /// 将文件树中选中的文件复制为 Markdown 提示词。
@@ -912,6 +914,8 @@ impl MarkdownMenuLink {
 /// 菜单所作用的目标：右键点击的位置，或弹出菜单的按钮。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MenuTarget {
+    /// Agent 对话：鼠标下的第几段（没有选中的字时菜单作用于它）。
+    AgentChat(Option<usize>),
     /// 辅助栏标签栏上的一个辅助标签。
     AuxTab(crate::app::AuxTab),
     /// 文件树下方大纲的标题行。

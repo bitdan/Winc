@@ -615,6 +615,8 @@ enum Drag {
     },
     /// 在日志详情中拖选文字（`App::drag_log_text`）。
     LogText,
+    /// 在 Agent 对话里拖选文字（`App::drag_agent_text`）。
+    AgentText,
     /// 在十六进制视图中拖选字节（`App::drag_hex`）。
     Hex,
     /// 在 Markdown 预览中拖选文字（`App::drag_markdown`）。

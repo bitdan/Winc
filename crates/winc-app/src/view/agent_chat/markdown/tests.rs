@@ -151,3 +151,35 @@ fn a_long_cell_wraps_and_the_row_grows() {
     // 各格的位置一样。
     assert_eq!(table[1].cells[1].x, table[2].cells[1].x);
 }
+
+#[test]
+fn wrapped_rows_are_soft_and_join_back_into_the_original() {
+    // 一行放 10 个字符："hello" 后面的空格放不下时记在上一行末尾。
+    let rows = layout("aaaa hello world\nnext", 100.0, SIZES, &mut measure);
+    let soft: Vec<bool> = rows.iter().map(|r| r.soft).collect();
+    assert_eq!(soft, vec![false, true, false]);
+    let joined: String = rows
+        .iter()
+        .enumerate()
+        .map(|(i, r)| {
+            let sep = if i > 0 && !r.soft { "\n" } else { "" };
+            format!("{sep}{}", r.text())
+        })
+        .collect();
+    assert_eq!(joined, "aaaa hello world\nnext");
+}
+
+#[test]
+fn table_rows_copy_cells_with_tabs() {
+    let rows = layout(
+        "| a | b |\n|---|---|\n| 1 | 2 |",
+        300.0,
+        SIZES,
+        &mut measure,
+    );
+    let cells: Vec<String> = (rows.iter())
+        .filter(|r| matches!(r.kind, RowKind::Table { .. }))
+        .map(Row::text)
+        .collect();
+    assert_eq!(cells, vec!["a\tb", "1\t2"]);
+}

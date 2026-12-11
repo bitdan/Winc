@@ -37,6 +37,7 @@ pub(super) fn command_label(command: MenuCommand) -> &'static str {
         MenuCommand::CopyFileName => t!("cmd-copy-file-name"),
         MenuCommand::CopyAsPrompt => t!("menu-copy-as-prompt"),
         MenuCommand::AttachToAgent => t!("menu-attach-to-agent"),
+        MenuCommand::QuoteToAgent => t!("menu-quote-to-agent"),
         MenuCommand::CopyReference => t!("cmd-copy-reference"),
         MenuCommand::Rename => t!("cmd-rename-file"),
         MenuCommand::Delete => t!("cmd-delete-file"),

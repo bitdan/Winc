@@ -62,6 +62,7 @@ agent-chat-discard-failed = Couldn't restore { $name }: { $error }
 agent-chat-mentioned = Files mentioned (relative to the working directory; read them as needed):
 agent-chat-no-files = No matching files
 menu-attach-to-agent = Send to Agent
+menu-quote-to-agent = Quote
 agent-chat-nothing-to-attach = Nothing in this tab to send
 agent-chat-title-new = New chat
 agent-chat-model-default = Default model

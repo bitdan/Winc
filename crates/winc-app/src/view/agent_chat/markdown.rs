@@ -92,6 +92,21 @@ pub(crate) struct Row {
     pub h: f32,
     /// 表格行的各格；别的行为空。
     pub cells: Vec<Cell>,
+    /// 上一行放不下折到这一行的（复制时和上一行直接接上，不加换行）。
+    pub soft: bool,
+}
+
+impl Row {
+    /// 这一行能选中的字：各段连起来；表格行各格之间用制表符隔开。
+    pub(crate) fn text(&self) -> String {
+        let join = |spans: &[Span]| spans.iter().map(|s| s.text.as_str()).collect::<String>();
+        if self.cells.is_empty() {
+            join(&self.spans)
+        } else {
+            let cells: Vec<String> = self.cells.iter().map(|c| join(&c.spans)).collect();
+            cells.join("\t")
+        }
+    }
 }
 
 /// 排版用的字号。
@@ -461,6 +476,7 @@ pub(crate) fn layout(
                 size: sizes.text,
                 h: text_h * 0.6,
                 cells: Vec::new(),
+                soft: false,
             }),
             Block::Table {
                 rows: table,
@@ -581,6 +597,7 @@ fn space() -> Row {
         size: 0.0,
         h: PARAGRAPH_GAP,
         cells: Vec::new(),
+        soft: false,
     }
 }
 
@@ -670,6 +687,7 @@ fn table_rows(
                 size,
                 h,
                 cells,
+                soft: false,
             });
         }
     }
@@ -735,6 +753,7 @@ fn code_rows(
             size,
             h,
             cells: Vec::new(),
+            soft: false,
         });
     }
     mark_code_ends(&mut rows[start..]);
@@ -782,7 +801,9 @@ fn wrap_into(
     let mut marker = marker;
     let mut row: Vec<Span> = Vec::new();
     let mut w = 0.0;
-    let new_row = |spans: Vec<Span>, marker: Option<String>| Row {
+    // 第一行以后都是折下来的。
+    let first = rows.len();
+    let new_row = |spans: Vec<Span>, marker: Option<String>, soft: bool| Row {
         spans,
         kind,
         indent,
@@ -790,6 +811,7 @@ fn wrap_into(
         size,
         h,
         cells: Vec::new(),
+        soft,
     };
     let push_piece = |row: &mut Vec<Span>, text: &str, style: Style| match row.last_mut() {
         Some(last) if last.style == style => last.text.push_str(text),
@@ -803,9 +825,14 @@ fn wrap_into(
         for piece in pieces(&span.text) {
             let mut pw = measure(f, piece);
             if w + pw > room && w > 0.0 {
-                rows.push(new_row(std::mem::take(&mut row), marker.take()));
+                let soft = rows.len() > first;
+                rows.push(new_row(std::mem::take(&mut row), marker.take(), soft));
                 w = 0.0;
                 if piece.trim().is_empty() {
+                    // 折行处的空白不画，记在上一行末尾，复制时词和词之间不会连在一起。
+                    if let Some(last) = rows.last_mut().and_then(|r| r.spans.last_mut()) {
+                        last.text.push_str(piece);
+                    }
                     continue;
                 }
             }
@@ -816,7 +843,8 @@ fn wrap_into(
                     let s = c.encode_utf8(&mut buf);
                     let cw = measure(f, s);
                     if w + cw > room && w > 0.0 {
-                        rows.push(new_row(std::mem::take(&mut row), marker.take()));
+                        let soft = rows.len() > first;
+                        rows.push(new_row(std::mem::take(&mut row), marker.take(), soft));
                         w = 0.0;
                     }
                     push_piece(&mut row, s, span.style);
@@ -829,7 +857,8 @@ fn wrap_into(
             w += pw;
         }
     }
-    rows.push(new_row(row, marker));
+    let soft = rows.len() > first;
+    rows.push(new_row(row, marker, soft));
 }
 
 /// 切成不能拆开的小段：连着的非空白、非中文字符是一个词，空白单独一段，中文、日文按字。

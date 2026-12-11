@@ -101,6 +101,11 @@ impl App {
             return;
         }
 
+        if let Some(target) = self.agent_chat_context_target(x, y) {
+            self.open_context_menu(target, (x, y));
+            return;
+        }
+
         let tab = self
             .tab_at(x, y)
             .and_then(|(index, _)| self.editor.tabs().get(index));
@@ -406,6 +411,7 @@ impl App {
                 menu
             }
             MenuTarget::Picture => vec![MenuEntry::Item(MenuCommand::CopyImage, true)],
+            MenuTarget::AgentChat(entry) => self.agent_chat_menu(*entry),
             MenuTarget::Editor(id) => 'editor: {
                 let Some(doc) = self.editor.document(*id) else {
                     return;

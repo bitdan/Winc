@@ -135,6 +135,10 @@ impl App {
 
     /// 复制输入框中选中的文字；`cut` 为 `true` 时同时删除选中的文字。
     pub(super) fn copy_field(&mut self, cut: bool) {
+        // Agent 输入框里没选字时，复制的是对话里选中的字。
+        if !cut && self.copy_agent_selection() {
+            return;
+        }
         let Some(text) = self
             .focused_field()
             .filter(|f| !f.is_masked())

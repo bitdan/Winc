@@ -62,6 +62,7 @@ agent-chat-discard-failed = 无法恢复 { $name }：{ $error }
 agent-chat-mentioned = 提到的文件（相对于工作目录，需要时自己读取）：
 agent-chat-no-files = 没有匹配的文件
 menu-attach-to-agent = 发送到 Agent
+menu-quote-to-agent = 引用
 agent-chat-nothing-to-attach = 当前标签没有可以发送的内容
 agent-chat-title-new = 新会话
 agent-chat-model-default = 默认模型

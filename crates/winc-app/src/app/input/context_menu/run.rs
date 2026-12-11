@@ -126,6 +126,7 @@ impl App {
                 }
             }
             MenuTarget::Editor(id) => self.run_editor_command(command, id),
+            MenuTarget::AgentChat(entry) => self.run_agent_chat_menu(command, entry),
             MenuTarget::Picture => {
                 if command == MenuCommand::CopyImage {
                     self.copy_shown_picture();

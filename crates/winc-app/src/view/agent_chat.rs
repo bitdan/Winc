@@ -30,7 +30,107 @@ const BUTTON_H: f32 = 22.0;
 mod markdown;
 mod status;
 
-use markdown::{CELL_PAD, Row, RowKind, Sizes, Style};
+use markdown::{CELL_PAD, Row, RowKind, Sizes, Span, Style};
+
+use crate::app::agent::chat::{ChatPoint, ChatRun, ChatState, chars_in};
+
+/// 第 `entry` 段排好了几行（还没排过时为 `None`）。
+pub(crate) fn row_count(chat: &ChatState, entry: usize) -> Option<usize> {
+    Some(chat.layout.entries.get(entry)?.as_ref()?.2.len())
+}
+
+/// 第 `entry` 段第 `row` 行的字。
+pub(crate) fn row_text(chat: &ChatState, entry: usize, row: usize) -> Option<String> {
+    Some(chat.layout.entries.get(entry)?.as_ref()?.2.get(row)?.text())
+}
+
+/// 从 `from` 到 `to`（`from` 在前）的字：同一段里折下来的行直接接上，别的行之间换行，段与段之间
+/// 空一行；从行首选起的列表行带上项目符号。
+pub(crate) fn selection_text(chat: &ChatState, from: ChatPoint, to: ChatPoint) -> String {
+    let mut out = String::new();
+    let mut last: Option<usize> = None;
+    let slots = chat.layout.entries.iter().enumerate();
+    for (i, slot) in slots.take(to.entry + 1).skip(from.entry) {
+        let Some((_, _, rows)) = slot else {
+            continue;
+        };
+        for (r, row) in rows.iter().enumerate() {
+            let text = row.text();
+            let Some((s, e)) = chars_in(Some((from, to)), (i, r), text.chars().count()).or(
+                // 选区里整行空着的行（段落间距）也算，换行要留下来。
+                ((i, r) > (from.entry, from.row) && (i, r) < (to.entry, to.row)).then_some((0, 0)),
+            ) else {
+                continue;
+            };
+            match last {
+                Some(prev) if prev != i => out.push_str("\n\n"),
+                Some(_) if !row.soft => out.push('\n'),
+                _ => {}
+            }
+            last = Some(i);
+            if s == 0
+                && let Some(marker) = &row.marker
+            {
+                out.push_str(marker);
+                out.push(' ');
+            }
+            out.extend(text.chars().skip(s).take(e - s));
+        }
+    }
+    out.trim_end().to_owned()
+}
+
+/// 画一行字时记下的东西：第几段、选区、记到哪里。
+struct Pick<'a> {
+    entry: usize,
+    sel: Option<(ChatPoint, ChatPoint)>,
+    runs: &'a mut Vec<ChatRun>,
+}
+
+impl Pick<'_> {
+    /// 记下第 `row` 行（矩形 `rect`，字从 `x0` 起，各字右边界 `edges`），有选中的部分先铺上选区
+    /// 的底色。
+    fn record(
+        &mut self,
+        app: &App,
+        frame: &mut Frame<'_>,
+        (row, rect, x0): (usize, Rect, f32),
+        edges: Vec<f32>,
+        clip: Rect,
+    ) {
+        if let Some((s, e)) = chars_in(self.sel, (self.entry, row), edges.len()) {
+            let left = if s == 0 { x0 } else { edges[s - 1] };
+            let band = Rect::new(left, rect.y, edges[e - 1] - left, rect.h);
+            frame.rect_clipped(band, 2.0, app.palette.selection, clip);
+        }
+        self.runs.push(ChatRun {
+            entry: self.entry,
+            row,
+            rect,
+            x: x0,
+            edges,
+        });
+    }
+}
+
+/// 从 `x` 起一个个量 `spans` 里的字，把右边界追加到 `edges`，返回量到的右端。
+fn char_edges(
+    frame: &mut Frame<'_>,
+    spans: &[Span],
+    size: f32,
+    mut x: f32,
+    edges: &mut Vec<f32>,
+) -> f32 {
+    let mut buf = [0u8; 4];
+    for span in spans {
+        let font = markdown::font(span.style, size);
+        for c in span.text.chars() {
+            x += frame.measure(font, c.encode_utf8(&mut buf));
+            edges.push(x);
+        }
+    }
+    x
+}
 
 /// 各段排好的行：段的位置 → （段的版本、宽度、行）。
 #[derive(Debug, Default)]
@@ -627,6 +727,7 @@ fn draw_transcript(
     let p = app.palette.clone();
     let width = area.w - 2.0 * PAD;
     let busy = app.agent.chat.busy();
+    app.agent.chat.runs.clear();
     if app.agent.chat.entries.is_empty() {
         let text = t!("agent-chat-empty", agent = app.agent.chat.backend.name());
         let font = Font::ui(app.fonts.ui_small);
@@ -695,6 +796,8 @@ fn draw_transcript(
     }
     let scroll = chat.scroll;
     let agent = chat.backend.name();
+    let sel = chat.sel;
+    let mut runs = Vec::new();
 
     frame.within(area, |frame| {
         let small = Font::ui(app.fonts.ui_small);
@@ -721,13 +824,28 @@ fn draw_transcript(
                 && let Some(tool) = entry.tool.as_deref()
             {
                 draw_tool(app, frame, (i, tool), (x, y, width), area, hits);
-                draw_rows(app, frame, rows, (x, y + TOOL_H + 2.0), width, area);
+                let pick = Pick {
+                    entry: i,
+                    sel,
+                    runs: &mut runs,
+                };
+                draw_rows(app, frame, rows, (x, y + TOOL_H + 2.0), width, area, pick);
             } else if entry.kind == EntryKind::User {
                 frame.rounded(Rect::new(x - 4.0, y, width + 8.0, h), 8.0, p.accent_fill);
                 let inner = (x - 4.0 + BUBBLE, y + BUBBLE - 2.0);
-                draw_rows(app, frame, rows, inner, width - 2.0 * BUBBLE, area);
+                let pick = Pick {
+                    entry: i,
+                    sel,
+                    runs: &mut runs,
+                };
+                draw_rows(app, frame, rows, inner, width - 2.0 * BUBBLE, area, pick);
             } else {
-                draw_rows(app, frame, rows, (x, y), width, area);
+                let pick = Pick {
+                    entry: i,
+                    sel,
+                    runs: &mut runs,
+                };
+                draw_rows(app, frame, rows, (x, y), width, area, pick);
             }
         }
         if busy {
@@ -744,6 +862,7 @@ fn draw_transcript(
     });
     app.agent.chat.entries = entries;
     app.agent.chat.layout = cache;
+    app.agent.chat.runs = runs;
 }
 
 /// 画排好的行，左上角在 (`x`, `y`)。
@@ -754,9 +873,10 @@ fn draw_rows(
     (x, mut y): (f32, f32),
     width: f32,
     clip: Rect,
+    mut pick: Pick<'_>,
 ) {
     let p = &*app.palette;
-    for row in rows {
+    for (r, row) in rows.iter().enumerate() {
         if y > clip.bottom() {
             break;
         }
@@ -765,7 +885,33 @@ fn draw_rows(
             continue;
         }
         if let RowKind::Table { header, top, end } = row.kind {
-            draw_table_row(app, frame, row, (x, y), (header, top, end), clip);
+            // 先铺表头的底色，再铺选区，最后画线和字。
+            if header && let Some(last) = row.cells.last() {
+                let band = Rect::new(x, y, last.x + last.w, row.h);
+                frame.rect_clipped(band, 0.0, p.hover, clip);
+            }
+            let mut edges = Vec::new();
+            for (c, cell) in row.cells.iter().enumerate() {
+                char_edges(
+                    frame,
+                    &cell.spans,
+                    row.size,
+                    x + cell.x + CELL_PAD,
+                    &mut edges,
+                );
+                if let Some(next) = row.cells.get(c + 1) {
+                    edges.push(x + next.x + CELL_PAD);
+                }
+            }
+            let x0 = x + row.cells.first().map_or(0.0, |c| c.x) + CELL_PAD;
+            pick.record(
+                app,
+                frame,
+                (r, Rect::new(x, y, width, row.h), x0),
+                edges,
+                clip,
+            );
+            draw_table_row(app, frame, row, (x, y), (top, end), clip);
             y += row.h;
             continue;
         }
@@ -787,6 +933,16 @@ fn draw_rows(
                 frame.rect_clipped(bg, 0.0, p.hover, clip);
             }
         }
+        let x0 = x + row.indent;
+        let mut edges = Vec::new();
+        char_edges(frame, &row.spans, row.size, x0, &mut edges);
+        pick.record(
+            app,
+            frame,
+            (r, Rect::new(x, y, width, row.h), x0),
+            edges,
+            clip,
+        );
         // 文字的基线：行高中间往下半个字高。
         let base = (y + row.h / 2.0 + row.size * 0.36).round();
         if let Some(marker) = &row.marker {
@@ -811,13 +967,13 @@ fn draw_rows(
     }
 }
 
-/// 表格的一行：表头铺底色，四周和格间画线，各格的字从格的左边留白处开始。
+/// 表格的一行：四周和格间画线（表头的底色由调用处先铺），各格的字从格的左边留白处开始。
 fn draw_table_row(
     app: &App,
     frame: &mut Frame<'_>,
     row: &Row,
     (x, y): (f32, f32),
-    (header, top, end): (bool, bool, bool),
+    (top, end): (bool, bool),
     clip: Rect,
 ) {
     let p = &*app.palette;
@@ -825,9 +981,6 @@ fn draw_table_row(
         return;
     };
     let w = last.x + last.w;
-    if header {
-        frame.rect_clipped(Rect::new(x, y, w, row.h), 0.0, p.hover, clip);
-    }
     let line = |frame: &mut Frame<'_>, rect: Rect| frame.rect_clipped(rect, 0.0, p.border, clip);
     if top {
         line(frame, Rect::new(x, y, w, 1.0));

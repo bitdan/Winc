@@ -15,12 +15,14 @@ mod mention;
 mod models;
 mod options;
 mod saved;
+mod select;
 mod status;
 mod tools;
 
 pub(crate) use attach::Attachment;
 pub(crate) use mention::MENTION_ROWS;
 pub(crate) use options::{ChatMenu, MenuKind, mode_label};
+pub(crate) use select::{ChatPoint, ChatRun, chars_in};
 pub(crate) use status::{AgentRun, Strip};
 pub(crate) use tools::Tool;
 
@@ -184,6 +186,10 @@ pub(crate) struct ChatState {
     pub confirm_discard: bool,
     /// 上一帧图标栏里 Agent 按钮的位置；没画时为 `None`。
     pub button: Option<Rect>,
+    /// 对话里选中的字：（起点，拖到的地方）。
+    pub sel: Option<(ChatPoint, ChatPoint)>,
+    /// 上一帧画出来的各行字（按位置找字用）。
+    pub runs: Vec<ChatRun>,
     /// 折好的行的缓存，归绘制代码管。
     pub layout: crate::view::agent_chat::LayoutCache,
     pub(super) next_revision: u64,
@@ -225,6 +231,8 @@ impl Default for ChatState {
             agents: Vec::new(),
             sessions: None,
             confirm_discard: false,
+            sel: None,
+            runs: Vec::new(),
             layout: Default::default(),
             next_revision: 0,
         }
@@ -401,6 +409,7 @@ impl App {
         chat.stop();
         chat.session = None;
         chat.entries.clear();
+        chat.sel = None;
         chat.plan.clear();
         chat.agents.clear();
         chat.strip = None;
@@ -773,6 +782,13 @@ impl App {
             return true;
         }
         self.agent.chat.confirm_discard = false;
+        // 对话上：按在字上开始选字，焦点给输入框（`Ctrl+C` 复制选中的字）。
+        if self.agent.chat.transcript.contains(x, y) {
+            self.press_agent_text(x, y);
+            self.set_focus(Focus::AgentInput);
+            self.request_redraw();
+            return true;
+        }
         self.set_focus(Focus::AgentInput);
         if self.field_at(x, y) == Some(Focus::AgentInput) {
             self.click_field(x, y);
