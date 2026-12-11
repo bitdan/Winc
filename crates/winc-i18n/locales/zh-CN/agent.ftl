@@ -104,3 +104,12 @@ agent-chat-allow-always = 总是允许
 agent-chat-allow-session = 本次会话都允许
 agent-chat-allowed-always = 已允许，以后不再问
 agent-chat-allowed-session = 已允许，本次会话不再问
+
+agent-chat-thinking = 思考中…
+agent-chat-thought = 思考了 { $secs } 秒
+agent-chat-asks = { $agent } 问你
+agent-chat-question-hint = 也可以在下面的输入框里写答案，按 Enter 提交
+agent-chat-question-confirm = 确定
+agent-chat-question-skip = 跳过
+agent-chat-answered = 已回答：{ $answers }
+agent-chat-question-skipped = 没有回答 Agent 的问题

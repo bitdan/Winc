@@ -104,3 +104,12 @@ agent-chat-allow-always = Always allow
 agent-chat-allow-session = Allow for this session
 agent-chat-allowed-always = allowed, won’t ask again
 agent-chat-allowed-session = allowed for this session
+
+agent-chat-thinking = Thinking…
+agent-chat-thought = Thought for { $secs }s
+agent-chat-asks = { $agent } asks
+agent-chat-question-hint = You can also type an answer below and press Enter
+agent-chat-question-confirm = OK
+agent-chat-question-skip = Skip
+agent-chat-answered = Answered: { $answers }
+agent-chat-question-skipped = Skipped the agent's question

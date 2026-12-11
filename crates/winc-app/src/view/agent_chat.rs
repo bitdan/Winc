@@ -158,6 +158,9 @@ fn layout_entry(app: &App, frame: &mut Frame<'_>, entry: &Entry, width: f32) -> 
             markdown::plain(&entry.text, Style::Error, width, sizes.text, &mut measure)
         }
         EntryKind::Tool => match entry.tool.as_deref() {
+            Some(tool) if tool.open && !tool.detail.is_empty() && tool.thinking => {
+                markdown::plain(&tool.detail, Style::Muted, width, sizes.small, &mut measure)
+            }
             Some(tool) if tool.open && !tool.detail.is_empty() && tool.diff => {
                 markdown::diff(&tool.detail, width, sizes.small, &mut measure)
             }
@@ -292,6 +295,11 @@ pub(in crate::view) fn draw_agent_chat(app: &mut App, frame: &mut Frame<'_>) {
             }
             None => {}
         }
+    }
+
+    // 问题卡片。
+    if let Some(asking) = app.agent.chat.questions.front().cloned() {
+        bottom = draw_question(app, frame, &asking, (area, bottom), &mut hits) - 6.0;
     }
 
     // 审批卡片。
@@ -703,6 +711,143 @@ fn draw_approval(
     card.y
 }
 
+/// 问题的一个答案一行（有说明时两行）的高度。
+const OPTION_H: f32 = 22.0;
+
+/// 问题卡片：谁问的（第几个问题）、问题、各个答案；能自己写答案时提示用输入框。单选点答案就答了，
+/// 多选勾好后点「确定」。返回卡片的上边。
+fn draw_question(
+    app: &App,
+    frame: &mut Frame<'_>,
+    asking: &crate::app::agent::chat::Asking,
+    (area, bottom): (Rect, f32),
+    hits: &mut Vec<(Rect, ChatHit)>,
+) -> f32 {
+    let Some(item) = asking.item() else {
+        return bottom + 6.0;
+    };
+    let p = &*app.palette;
+    let width = area.w - 2.0 * PAD - 20.0;
+    let small = Font::ui(app.fonts.ui_small);
+    let text = Font::ui(app.fonts.ui);
+    let line = (app.fonts.ui * 1.5).round();
+
+    let mut head = t!("agent-chat-asks", agent = app.agent.chat.backend.name());
+    let count = asking.question.items.len();
+    if count > 1 {
+        head.push_str(&format!("（{}/{count}）", asking.step + 1));
+    }
+    if !item.header.is_empty() {
+        head.push_str(" · ");
+        head.push_str(&item.header);
+    }
+    let mut question = Vec::new();
+    wrap(frame, text, &item.question, width, &mut question);
+    let option_h = |o: &winc_agent::chat::QuestionOption| {
+        if o.description.is_empty() {
+            OPTION_H
+        } else {
+            OPTION_H + SMALL_LINE - 4.0
+        }
+    };
+    let options_h: f32 = item.options.iter().map(option_h).sum();
+    let mut hint = Vec::new();
+    if item.other {
+        wrap(
+            frame,
+            small,
+            t!("agent-chat-question-hint"),
+            width,
+            &mut hint,
+        );
+    }
+    let h = 8.0
+        + SMALL_LINE
+        + question.len() as f32 * line
+        + 4.0
+        + options_h
+        + hint.len() as f32 * SMALL_LINE
+        + 8.0
+        + BUTTON_H
+        + 8.0;
+    let card = Rect::new(area.x + PAD, bottom - h, area.w - 2.0 * PAD, h);
+    frame.rounded(card.inset(-1.0, -1.0), 7.0, p.accent);
+    frame.rounded(card, 6.0, p.popup_bg);
+    let x = card.x + 10.0;
+    let mut y = card.y + 8.0;
+    frame.text(
+        small,
+        (x, baseline(y, SMALL_LINE)),
+        &head,
+        p.text_muted,
+        card,
+    );
+    y += SMALL_LINE;
+    for row in &question {
+        frame.text(text, (x, baseline(y, line)), row, p.text, card);
+        y += line;
+    }
+    y += 4.0;
+
+    // 答案：单选是圆圈，多选是方框。
+    let (mx, my) = app.mouse_position();
+    for (i, option) in item.options.iter().enumerate() {
+        let rh = option_h(option);
+        let row = Rect::new(card.x + 4.0, y, card.w - 8.0, rh);
+        if row.contains(mx, my) {
+            frame.rounded(row, 4.0, p.hover);
+        }
+        let picked = asking.picked.contains(&i);
+        let mark = match (item.multi, picked) {
+            (true, true) => "☑",
+            (true, false) => "☐",
+            (false, _) => "○",
+        };
+        let ink = if picked { p.accent } else { p.text_muted };
+        frame.text(small, (x, baseline(y, OPTION_H)), mark, ink, card);
+        let label_x = x + 18.0;
+        let room = card.right() - 10.0 - label_x;
+        let label = ellipsize(frame, small, &option.label, room);
+        frame.text(
+            small,
+            (label_x, baseline(y, OPTION_H)),
+            &label,
+            p.text,
+            card,
+        );
+        if !option.description.is_empty() {
+            let note = ellipsize(frame, small, &option.description, room);
+            let at = (label_x, baseline(y + OPTION_H - 6.0, SMALL_LINE));
+            frame.text(small, at, &note, p.text_dim, card);
+        }
+        hits.push((row, ChatHit::Choose(i)));
+        y += rh;
+    }
+    for row in &hint {
+        frame.text(small, (x, baseline(y, SMALL_LINE)), row, p.text_dim, card);
+        y += SMALL_LINE;
+    }
+
+    // 按钮：跳过；多选还有「确定」（勾了才能点）。
+    let mut right = card.right() - 8.0;
+    let by = card.bottom() - 8.0 - BUTTON_H;
+    let confirm = item.multi.then(|| t!("agent-chat-question-confirm"));
+    let buttons = [
+        confirm.map(|label| (label, ChatHit::ConfirmChoice, !asking.picked.is_empty())),
+        Some((t!("agent-chat-question-skip"), ChatHit::SkipQuestion, false)),
+    ];
+    for (label, hit, primary) in buttons.into_iter().flatten() {
+        let w = frame.measure(small, label) + 20.0;
+        let rect = Rect::new(right - w, by, w, BUTTON_H);
+        frame.rounded(rect, 5.0, if primary { p.accent } else { p.hover });
+        let ink = if primary { p.text_on_accent } else { p.text };
+        ui_text_small(frame, app, rect.x + 10.0, rect, label, ink, card);
+        hits.push((rect, hit));
+        right = rect.x - 6.0;
+    }
+    card.y
+}
+
 /// 差异行的颜色：加的行、删的行；不是差异行时为 `None`。
 fn diff_ink(p: &crate::theme::Palette, line: &str) -> Option<Color> {
     if line.starts_with('+') && !line.starts_with("+++") {
@@ -1063,11 +1208,20 @@ fn draw_tool(
         frame.text(small, (right - w, base), &tool.result, ink, clip);
         right -= w + 8.0;
     }
-    let mono = Font::mono(size);
+    // 思考块的标题是一句话，不是命令。
+    let font = if tool.thinking {
+        small
+    } else {
+        Font::mono(size)
+    };
     let title_clip = Rect::new(x + 14.0, y, (right - x - 14.0).max(0.0), TOOL_H).intersect(clip);
-    let ink = if tool.ok { p.text } else { p.error };
-    let title = ellipsize(frame, mono, &tool.title, title_clip.w);
-    frame.text(mono, (x + 14.0, base), &title, ink, title_clip);
+    let ink = match (tool.ok, tool.thinking) {
+        (false, _) => p.error,
+        (true, true) => p.text_muted,
+        (true, false) => p.text,
+    };
+    let title = ellipsize(frame, font, &tool.title, title_clip.w);
+    frame.text(font, (x + 14.0, base), &title, ink, title_clip);
     if has_detail && let Some(seen) = visible(row, clip) {
         hits.push((seen, ChatHit::Toggle(index)));
     }

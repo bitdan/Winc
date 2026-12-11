@@ -33,6 +33,8 @@ pub(crate) struct Tool {
     pub file: Option<PathBuf>,
     /// 点开了。
     pub open: bool,
+    /// 这是思考过程（点开是思考的内容，按文字排而不是按代码）。
+    pub thinking: bool,
 }
 
 /// 本次会话改过的一个文件。
@@ -138,6 +140,7 @@ impl App {
             diff: false,
             file: None,
             open: false,
+            thinking: false,
         });
     }
 
@@ -156,6 +159,7 @@ impl App {
             diff: false,
             file: None,
             open: false,
+            thinking: false,
         });
     }
 
@@ -188,6 +192,7 @@ impl App {
                 diff: true,
                 file: Some(path),
                 open: false,
+                thinking: false,
             });
         }
     }

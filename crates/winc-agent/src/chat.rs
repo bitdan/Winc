@@ -189,6 +189,42 @@ pub enum ApprovalKind {
     },
 }
 
+/// Agent 问用户的一组问题（Claude 的 `AskUserQuestion`、Codex 的 `item/tool/requestUserInput`），
+/// 用 [`Chat::answer`] 答复。
+#[derive(Debug, Clone, PartialEq)]
+pub struct Question {
+    /// 请求的编号，原样答复。
+    pub id: Json,
+    /// 各个问题。
+    pub items: Vec<QuestionItem>,
+}
+
+/// 一个问题。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QuestionItem {
+    /// 短标题（例如「颜色」）。
+    pub header: String,
+    /// 问题。
+    pub question: String,
+    /// 可选的答案；没有时只能自己写。
+    pub options: Vec<QuestionOption>,
+    /// 可以选好几个。
+    pub multi: bool,
+    /// 可以不选，自己写答案。
+    pub other: bool,
+    /// 答复时用的键：Codex 是问题的编号，Claude 是问题本身。
+    pub key: String,
+}
+
+/// 问题的一个可选答案。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QuestionOption {
+    /// 答案。
+    pub label: String,
+    /// 说明。
+    pub description: String,
+}
+
 /// 对话的进展。
 #[derive(Debug, Clone, PartialEq)]
 pub enum Event {
@@ -209,6 +245,12 @@ pub enum Event {
     TurnStarted,
     /// 回答的一段文字。
     Text(String),
+    /// 思考过程的一段文字；开始思考时先来一个空的（Agent 不给思考的内容时只有这一个）。
+    Thinking(String),
+    /// 这一段思考结束。
+    ThinkingDone,
+    /// Agent 问用户问题，见 [`Question`]。
+    Question(Question),
     /// 一条回答说完了。
     MessageDone,
     /// 开始运行命令。
@@ -336,6 +378,8 @@ pub(crate) trait Protocol: Send {
     fn interrupt(&mut self) -> Vec<String>;
     /// 答复审批 `id`。
     fn approve(&mut self, id: &Json, decision: Decision) -> Vec<String>;
+    /// 答复问题 `id`：每个问题选的答案（或自己写的）；`None` 是不回答。
+    fn answer(&mut self, id: &Json, answers: Option<Vec<Vec<String>>>) -> Vec<String>;
     /// 改设置：Claude 马上生效，Codex 从下一轮起生效。
     fn configure(&mut self, settings: &Settings) -> Vec<String>;
     /// 是否正在回答。
@@ -516,6 +560,12 @@ impl Chat {
     /// 答复审批 `id`：允许、允许并记住或拒绝。
     pub fn approve(&self, id: &Json, decision: Decision) {
         let send = self.shared.protocol().approve(id, decision);
+        self.shared.send(send);
+    }
+
+    /// 答复 Agent 的问题 `id`：按问题的顺序，每个问题选的答案（或自己写的）；`None` 是不回答。
+    pub fn answer(&self, id: &Json, answers: Option<Vec<Vec<String>>>) {
+        let send = self.shared.protocol().answer(id, answers);
         self.shared.send(send);
     }
 

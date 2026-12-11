@@ -10,7 +10,11 @@
 //! - 服务端通知：`item/started`、`item/completed`、`item/agentMessage/delta`、
 //!   `turn/started`、`turn/completed`、`error`；
 //! - 服务端请求（要本端答复）：`item/commandExecution/requestApproval`、
-//!   `item/fileChange/requestApproval`。其余服务端请求一律答复「不支持」，免得对方一直等。
+//!   `item/fileChange/requestApproval`，以及问用户问题的 `item/tool/requestUserInput`（实验性）。
+//!   其余服务端请求一律答复「不支持」，免得对方一直等。
+//!
+//! 思考：`reasoning` 项开始、结束，`item/reasoning/summaryTextDelta`（每轮都请求 `summary: auto`）
+//! 和 `item/reasoning/textDelta` 是思考的内容。经有的服务商转发时不给内容，只有开始和结束。
 //!
 //! 计划：`turn/plan/updated` 通知每次给出完整的计划。历史会话：`thread/list`（按工作目录筛）列出，
 //! 续上时用 `thread/resume` 代替 `thread/start`，答复里的 `thread.turns` 是已有的消息。
@@ -28,7 +32,7 @@ use winc_config::Json;
 
 use crate::chat::{
     Approval, ApprovalKind, Decision, Event, FileChange, Handled, Input, ModelInfo, Past, PlanStep,
-    Protocol, Remember, SessionInfo, Settings, StepStatus,
+    Protocol, Question, QuestionItem, QuestionOption, Remember, SessionInfo, Settings, StepStatus,
 };
 
 /// 本端发出、还在等答复的请求。
@@ -55,6 +59,8 @@ pub(crate) struct Session {
     settings: Settings,
     /// 开始了、还没结束的改文件的项：审批请求只带项的编号。
     changes: HashMap<String, Vec<FileChange>>,
+    /// 等待答复的问题：请求编号（紧凑的 JSON）→ 各问题的编号。
+    questions: HashMap<String, Vec<String>>,
 }
 
 impl Session {
@@ -118,6 +124,7 @@ impl Session {
         let mut params = vec![
             ("threadId", Json::String(thread)),
             ("input", Json::Array(items)),
+            ("summary", Json::String("auto".into())),
         ];
         let settings = &self.settings;
         if let Some(model) = &settings.model {
@@ -257,6 +264,17 @@ impl Session {
                     out.events.push(Event::Text(delta.to_owned()));
                 }
             }
+            "item/reasoning/summaryTextDelta" | "item/reasoning/textDelta" => {
+                if let Some(delta) = text("delta").filter(|d| !d.is_empty()) {
+                    out.events.push(Event::Thinking(delta.to_owned()));
+                }
+            }
+            // 摘要的第二段起另起一段。
+            "item/reasoning/summaryPartAdded"
+                if params.get("summaryIndex").and_then(Json::as_number) > Some(0.0) =>
+            {
+                out.events.push(Event::Thinking("\n\n".to_owned()));
+            }
             "turn/started" => {
                 let turn = params.get("turn").and_then(|t| t.get("id"));
                 self.turn = turn.and_then(Json::as_str).map(str::to_owned);
@@ -320,6 +338,8 @@ impl Session {
         let id = field("id").to_owned();
         match (field("type"), done) {
             ("agentMessage", true) => out.events.push(Event::MessageDone),
+            ("reasoning", false) => out.events.push(Event::Thinking(String::new())),
+            ("reasoning", true) => out.events.push(Event::ThinkingDone),
             ("commandExecution", false) => out.events.push(Event::Command(field("command").into())),
             ("commandExecution", true) => out.events.push(Event::CommandDone {
                 command: field("command").to_owned(),
@@ -344,6 +364,10 @@ impl Session {
     }
 
     fn server_request(&mut self, method: &str, id: &Json, params: &Json, out: &mut Handled) {
+        if method == "item/tool/requestUserInput" {
+            self.ask_user(id, params, out);
+            return;
+        }
         let reason = params
             .get("reason")
             .and_then(Json::as_str)
@@ -376,6 +400,47 @@ impl Session {
             id: id.clone(),
             what,
             remember: Remember::Session,
+        }));
+    }
+}
+
+impl Session {
+    /// `item/tool/requestUserInput`：把问题交给界面；答复是问题编号 → `{ answers: [...] }`。
+    fn ask_user(&mut self, id: &Json, params: &Json, out: &mut Handled) {
+        let questions = params
+            .get("questions")
+            .and_then(Json::as_array)
+            .unwrap_or(&[]);
+        let text = |q: &Json, key: &str| q.get(key).and_then(Json::as_str).unwrap_or("").to_owned();
+        let items: Vec<QuestionItem> = (questions.iter())
+            .map(|q| {
+                let options: Vec<QuestionOption> = (q
+                    .get("options")
+                    .and_then(Json::as_array)
+                    .unwrap_or(&[])
+                    .iter())
+                .map(|o| QuestionOption {
+                    label: text(o, "label"),
+                    description: text(o, "description"),
+                })
+                .collect();
+                QuestionItem {
+                    header: text(q, "header"),
+                    question: text(q, "question"),
+                    // 没有选项时只能自己写。
+                    other: options.is_empty()
+                        || q.get("isOther").and_then(Json::as_bool) == Some(true),
+                    options,
+                    multi: false,
+                    key: text(q, "id"),
+                }
+            })
+            .collect();
+        let keys = items.iter().map(|q| q.key.clone()).collect();
+        self.questions.insert(id.compact(), keys);
+        out.events.push(Event::Question(Question {
+            id: id.clone(),
+            items,
         }));
     }
 }
@@ -530,6 +595,18 @@ impl Protocol for Session {
 
     fn approve(&mut self, id: &Json, decision: Decision) -> Vec<String> {
         vec![self::decision(id, decision)]
+    }
+
+    fn answer(&mut self, id: &Json, answers: Option<Vec<Vec<String>>>) -> Vec<String> {
+        let keys = self.questions.remove(&id.compact()).unwrap_or_default();
+        let given = (keys.into_iter().zip(answers.unwrap_or_default()))
+            .map(|(key, picked)| {
+                let picked = Json::Array(picked.into_iter().map(Json::String).collect());
+                (key, Json::object([("answers", picked)]))
+            })
+            .collect();
+        let result = Json::object([("answers", Json::Object(given))]);
+        vec![Json::object([("id", id.clone()), ("result", result)]).compact()]
     }
 
     fn configure(&mut self, settings: &Settings) -> Vec<String> {

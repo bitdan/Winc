@@ -31,7 +31,7 @@ use winc_config::Json;
 
 use crate::chat::{
     Approval, ApprovalKind, Decision, Event, FileChange, Handled, Input, ModelInfo, Past, PlanStep,
-    Protocol, Remember, SessionInfo, Settings, StepStatus,
+    Protocol, Question, QuestionItem, QuestionOption, Remember, SessionInfo, Settings, StepStatus,
 };
 
 /// `claude` 的参数。
@@ -47,6 +47,9 @@ pub(crate) const ARGS: &[&str] = &[
     "stdio",
     // 让工具条能切到「全自动」（bypassPermissions）；只是允许切，启动时不开。
     "--allow-dangerously-skip-permissions",
+    // 思考过程给出摘要（默认只给签名，看不到内容）。
+    "--thinking-display",
+    "summarized",
 ];
 
 /// `initialize` 控制请求的编号。
@@ -70,6 +73,10 @@ pub(crate) struct Session {
     asked: HashMap<String, (Json, Json)>,
     /// 正在输出的内容块是文字。
     in_text: bool,
+    /// 正在输出的内容块是思考。
+    in_thinking: bool,
+    /// 等待答复的问题：编号 → 各问题的键（答复时按顺序对上）。
+    questions: HashMap<String, Vec<String>>,
     /// `TaskCreate` 记下的待办：编号和这一步。
     tasks: Vec<(String, PlanStep)>,
 }
@@ -224,6 +231,28 @@ impl Protocol for Session {
         vec![control_response(id, Ok(reply))]
     }
 
+    fn answer(&mut self, id: &Json, answers: Option<Vec<Vec<String>>>) -> Vec<String> {
+        let key = id.as_str().unwrap_or_default();
+        let keys = self.questions.remove(key).unwrap_or_default();
+        let input = self.asked.remove(key).map(|(input, _)| input);
+        let (Some(answers), Some(Json::Object(mut fields))) = (answers, input) else {
+            let reply = Json::object([
+                ("behavior", Json::String("deny".into())),
+                ("message", Json::String("用户没有回答这些问题".into())),
+            ]);
+            return vec![control_response(id, Ok(reply))];
+        };
+        let given = (keys.into_iter().zip(answers))
+            .map(|(key, picked)| (key, Json::String(picked.join(", "))))
+            .collect();
+        fields.insert("answers".to_owned(), Json::Object(given));
+        let reply = Json::object([
+            ("behavior", Json::String("allow".into())),
+            ("updatedInput", Json::Object(fields)),
+        ]);
+        vec![control_response(id, Ok(reply))]
+    }
+
     fn busy(&self) -> bool {
         self.busy
     }
@@ -363,16 +392,28 @@ impl Session {
             "content_block_start" => {
                 let block = event.get("content_block").unwrap_or(&Json::Null);
                 self.in_text = field(block, "type") == "text";
+                self.in_thinking = field(block, "type") == "thinking";
+                if self.in_thinking {
+                    out.events.push(Event::Thinking(String::new()));
+                }
             }
             "content_block_delta" => {
                 let delta = event.get("delta").unwrap_or(&Json::Null);
-                if field(delta, "type") == "text_delta" {
-                    out.events
-                        .push(Event::Text(field(delta, "text").to_owned()));
+                match field(delta, "type") {
+                    "text_delta" => out
+                        .events
+                        .push(Event::Text(field(delta, "text").to_owned())),
+                    "thinking_delta" if !field(delta, "thinking").is_empty() => out
+                        .events
+                        .push(Event::Thinking(field(delta, "thinking").to_owned())),
+                    _ => {}
                 }
             }
             "content_block_stop" if std::mem::take(&mut self.in_text) => {
                 out.events.push(Event::MessageDone);
+            }
+            "content_block_stop" if std::mem::take(&mut self.in_thinking) => {
+                out.events.push(Event::ThinkingDone);
             }
             _ => {}
         }
@@ -388,6 +429,10 @@ impl Session {
         }
         let name = field(request, "tool_name");
         let input = request.get("input").cloned().unwrap_or(Json::Null);
+        if name == "AskUserQuestion" {
+            self.ask_user(id, input, out);
+            return;
+        }
         let what = match name {
             "Bash" | "PowerShell" => ApprovalKind::Command {
                 command: field(&input, "command").to_owned(),
@@ -418,6 +463,42 @@ impl Session {
         }
         out.events
             .push(Event::Approval(Approval { id, what, remember }));
+    }
+}
+
+impl Session {
+    /// `AskUserQuestion`：把问题交给界面；答复时把答案加进参数交回（`answers`：问题 → 答案，
+    /// 选了几个时用 `, ` 连起来）。
+    fn ask_user(&mut self, id: Json, input: Json, out: &mut Handled) {
+        let questions = input
+            .get("questions")
+            .and_then(Json::as_array)
+            .unwrap_or(&[]);
+        let items: Vec<QuestionItem> = (questions.iter())
+            .map(|q| QuestionItem {
+                header: field(q, "header").to_owned(),
+                question: field(q, "question").to_owned(),
+                options: (q
+                    .get("options")
+                    .and_then(Json::as_array)
+                    .unwrap_or(&[])
+                    .iter())
+                .map(|o| QuestionOption {
+                    label: field(o, "label").to_owned(),
+                    description: field(o, "description").to_owned(),
+                })
+                .collect(),
+                multi: q.get("multiSelect").and_then(Json::as_bool) == Some(true),
+                other: true,
+                key: field(q, "question").to_owned(),
+            })
+            .collect();
+        if let Some(key) = id.as_str() {
+            let keys = items.iter().map(|q| q.key.clone()).collect();
+            self.questions.insert(key.to_owned(), keys);
+            self.asked.insert(key.to_owned(), (input, Json::Null));
+        }
+        out.events.push(Event::Question(Question { id, items }));
     }
 }
 

@@ -50,6 +50,9 @@ fn a_turn_streams_text_tools_and_the_result() {
             Event::Ready {
                 model: "claude-opus-5-5".into()
             },
+            Event::Thinking(String::new()),
+            Event::Thinking("hmm".into()),
+            Event::ThinkingDone,
             Event::CommandDone {
                 command: "echo hi".into(),
                 exit: None,
@@ -329,4 +332,59 @@ fn always_allow_hands_back_claudes_suggested_rules() {
     };
     assert_eq!(approval.remember, Remember::No);
     assert!(!s.approve(&approval.id, Decision::Allow)[0].contains("updatedPermissions"));
+}
+
+#[test]
+fn thinking_streams_between_start_and_stop() {
+    let mut s = session();
+    let event = |e: &str| format!(r#"{{"type":"stream_event","event":{e}}}"#);
+    let mut events = Vec::new();
+    for e in [
+        r#"{"type":"content_block_start","content_block":{"type":"thinking","thinking":""}}"#,
+        r#"{"type":"content_block_delta","delta":{"type":"thinking_delta","thinking":"factor it"}}"#,
+        r#"{"type":"content_block_delta","delta":{"type":"signature_delta","signature":"x"}}"#,
+        r#"{"type":"content_block_stop"}"#,
+    ] {
+        events.extend(s.handle(&event(e)).events);
+    }
+    assert_eq!(
+        events,
+        vec![
+            Event::Thinking(String::new()),
+            Event::Thinking("factor it".into()),
+            Event::ThinkingDone,
+        ]
+    );
+}
+
+#[test]
+fn ask_user_question_hands_the_answers_back_in_the_input() {
+    let mut s = session();
+    let asked = s.handle(
+        r#"{"type":"control_request","request_id":"q1","request":{"subtype":"can_use_tool","tool_name":"AskUserQuestion","input":{"questions":[{"question":"Which color?","header":"Color","multiSelect":false,"options":[{"label":"Red","description":"r"},{"label":"Blue","description":"b"}]}]}}}"#,
+    );
+    let Some(Event::Question(question)) = asked.events.first() else {
+        panic!("{asked:?}");
+    };
+    let item = &question.items[0];
+    assert_eq!(
+        (item.header.as_str(), item.question.as_str()),
+        ("Color", "Which color?")
+    );
+    assert_eq!(item.options[1].label, "Blue");
+    assert!(item.other && !item.multi);
+    let reply = s.answer(&question.id, Some(vec![vec!["Blue".into()]]));
+    assert!(reply[0].contains(r#""behavior":"allow""#), "{}", reply[0]);
+    assert!(
+        reply[0].contains(r#""answers":{"Which color?":"Blue"}"#),
+        "{}",
+        reply[0]
+    );
+    assert!(reply[0].contains(r#""questions":"#), "{}", reply[0]);
+    // 不回答是拒绝。
+    s.handle(
+        r#"{"type":"control_request","request_id":"q2","request":{"subtype":"can_use_tool","tool_name":"AskUserQuestion","input":{"questions":[]}}}"#,
+    );
+    let reply = s.answer(&Json::String("q2".into()), None);
+    assert!(reply[0].contains(r#""behavior":"deny""#), "{}", reply[0]);
 }

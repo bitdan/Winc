@@ -14,6 +14,7 @@ mod attach;
 mod mention;
 mod models;
 mod options;
+mod question;
 mod saved;
 mod select;
 mod status;
@@ -22,6 +23,7 @@ mod tools;
 pub(crate) use attach::Attachment;
 pub(crate) use mention::MENTION_ROWS;
 pub(crate) use options::{ChatMenu, MenuKind, mode_label};
+pub(crate) use question::Asking;
 pub(crate) use select::{ChatPoint, ChatRun, chars_in};
 pub(crate) use status::{AgentRun, Strip};
 pub(crate) use tools::Tool;
@@ -115,6 +117,12 @@ pub(crate) enum ChatHit {
     AlwaysAllow,
     /// 拒绝最前面的审批。
     Deny,
+    /// 问题卡片上第几个答案。
+    Choose(usize),
+    /// 多选的问题点「确定」。
+    ConfirmChoice,
+    /// 不回答问题。
+    SkipQuestion,
 }
 
 /// 聊天面板的状态。
@@ -140,6 +148,10 @@ pub(crate) struct ChatState {
     pub follow: bool,
     /// 等待答复的审批，最前面的显示在卡片上。
     pub approvals: VecDeque<Approval>,
+    /// Agent 问的、还没答的问题，最前面的显示在卡片上。
+    pub questions: VecDeque<Asking>,
+    /// 正在写的思考块：第几段、什么时候开始的。
+    pub thinking: Option<(usize, std::time::Instant)>,
     /// Agent 用的模型；会话建立后才知道。
     pub model: Option<String>,
     /// 上一帧画出的可点的地方。
@@ -208,6 +220,8 @@ impl Default for ChatState {
             scroll: 0.0,
             follow: true,
             approvals: VecDeque::new(),
+            questions: VecDeque::new(),
+            thinking: None,
             model: None,
             hits: Vec::new(),
             transcript: Rect::new(0.0, 0.0, 0.0, 0.0),
@@ -272,6 +286,8 @@ impl ChatState {
     fn stop(&mut self) {
         self.chat = None;
         self.approvals.clear();
+        self.questions.clear();
+        self.thought();
         self.model = None;
     }
 }
@@ -479,6 +495,9 @@ impl App {
             ChatHit::Allow => self.answer_agent_approval(Decision::Allow),
             ChatHit::AlwaysAllow => self.answer_agent_approval(Decision::AllowAndRemember),
             ChatHit::Deny => self.answer_agent_approval(Decision::Deny),
+            ChatHit::Choose(i) => self.choose_agent_option(i),
+            ChatHit::ConfirmChoice => self.confirm_agent_options(),
+            ChatHit::SkipQuestion => self.skip_agent_question(),
         }
         self.request_redraw();
     }
@@ -523,6 +542,11 @@ impl App {
     fn send_agent_input(&mut self) {
         let text = self.agent.chat.input.text().trim().to_owned();
         if text.is_empty() {
+            return;
+        }
+        // Agent 在等问题的答案：写的就是答案。
+        if self.answer_agent_question_text(&text) {
+            self.agent.chat.input.set_text("");
             return;
         }
         if self.agent.chat.busy() {
@@ -612,6 +636,21 @@ impl App {
 
     fn agent_chat_event(&mut self, event: Event) {
         let chat = &mut self.agent.chat;
+        // 回答、工具、审批、问题、这一轮结束都说明这段思考结束了（模型列表之类不算）。
+        if matches!(
+            event,
+            Event::Text(_)
+                | Event::Command(_)
+                | Event::CommandDone { .. }
+                | Event::Step { .. }
+                | Event::Files(_)
+                | Event::Approval(_)
+                | Event::Question(_)
+                | Event::TurnDone { .. }
+                | Event::Error(_)
+        ) {
+            chat.thought();
+        }
         match event {
             Event::Ready { model } => chat.model = Some(model).filter(|m| !m.is_empty()),
             Event::Models(models) => {
@@ -622,6 +661,9 @@ impl App {
             Event::Effort(effort) => chat.agent_effort = Some(effort),
             Event::TurnStarted | Event::Command(_) => {}
             Event::Text(text) => chat.append_answer(&text),
+            Event::Thinking(text) => chat.think(&text),
+            Event::ThinkingDone => chat.thought(),
+            Event::Question(question) => self.agent_question(question),
             // 下一段回答另起：中间可能隔着工具。
             Event::MessageDone => chat.push(EntryKind::Note, String::new()),
             Event::CommandDone {

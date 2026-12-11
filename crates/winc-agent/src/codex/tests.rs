@@ -152,7 +152,7 @@ fn approvals_carry_the_request_and_the_pending_changes() {
 #[test]
 fn unknown_server_requests_are_refused_and_errors_reported() {
     let mut session = opened();
-    let other = session.handle(r#"{"id":9,"method":"item/tool/requestUserInput","params":{}}"#);
+    let other = session.handle(r#"{"id":9,"method":"item/tool/call","params":{}}"#);
     assert!(other.events.is_empty());
     assert!(other.send[0].contains(r#""id":9"#) && other.send[0].contains("-32601"));
 
@@ -262,5 +262,46 @@ fn resuming_lists_history_and_plans_and_sessions_come_through() {
             title: "第一行".into(),
             updated: 5
         }])]
+    );
+}
+
+#[test]
+fn reasoning_and_user_input_requests() {
+    let mut session = opened();
+    ready(&mut session);
+    let sent = session.ask(vec![Input::Text("hi".into())]);
+    assert!(sent[0].contains(r#""summary":"auto""#));
+    let mut events = Vec::new();
+    for line in [
+        r#"{"method":"item/started","params":{"item":{"type":"reasoning","id":"r1","summary":[],"content":[]}}}"#,
+        r#"{"method":"item/reasoning/summaryTextDelta","params":{"itemId":"r1","delta":"look","summaryIndex":0}}"#,
+        r#"{"method":"item/reasoning/summaryPartAdded","params":{"itemId":"r1","summaryIndex":1}}"#,
+        r#"{"method":"item/completed","params":{"item":{"type":"reasoning","id":"r1","summary":[],"content":[]}}}"#,
+    ] {
+        events.extend(session.handle(line).events);
+    }
+    assert_eq!(
+        events,
+        vec![
+            Event::Thinking(String::new()),
+            Event::Thinking("look".into()),
+            Event::Thinking("\n\n".into()),
+            Event::ThinkingDone,
+        ]
+    );
+    let asked = session.handle(
+        r#"{"id":7,"method":"item/tool/requestUserInput","params":{"threadId":"t1","turnId":"u","itemId":"i","isBlocking":true,"questions":[{"id":"color","header":"Color","question":"Which?","isOther":false,"isSecret":false,"options":[{"label":"Red","description":""}]},{"id":"name","header":"Name","question":"Name?","isOther":false,"isSecret":false,"options":null}]}}"#,
+    );
+    let Some(Event::Question(question)) = asked.events.first() else {
+        panic!("{asked:?}");
+    };
+    assert!(!question.items[0].other && question.items[1].other);
+    let reply = session.answer(
+        &question.id,
+        Some(vec![vec!["Red".into()], vec!["Ann".into()]]),
+    );
+    assert_eq!(
+        reply[0],
+        r#"{"id":7,"result":{"answers":{"color":{"answers":["Red"]},"name":{"answers":["Ann"]}}}}"#
     );
 }
