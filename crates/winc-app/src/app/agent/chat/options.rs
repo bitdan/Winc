@@ -5,6 +5,8 @@
 //! 模型菜单会先启动会话（只握手，不提问）。
 //!
 //! 下拉菜单在点的按钮上方弹出，每项一个名字、一句说明，选中的打勾。点菜单外面或按 `Esc` 关掉。
+//! 模型和思考强度在同一个菜单里：上面列模型，分隔线下一行「思考强度 高 ›」，点它在旁边弹出
+//! 强度的二级菜单。
 
 use cpui_render::Rect;
 use winc_agent::chat::{Backend, ModelInfo, Settings};
@@ -22,7 +24,7 @@ pub(crate) enum MenuKind {
     Mode,
     /// 模型。
     Model,
-    /// 思考强度。
+    /// 思考强度：模型菜单的二级菜单。
     Effort,
     /// 顶栏的「更多」：导出对话……
     More,
@@ -37,6 +39,25 @@ pub(crate) struct MenuItem {
     pub detail: String,
     /// 是现在选的。
     pub checked: bool,
+    /// 右边灰字显示的现值（二级菜单那一行用）；没有时为空。
+    pub value: String,
+    /// 点它弹出二级菜单，而不是选中。
+    pub submenu: bool,
+    /// 上面画一条分隔线。
+    pub separator: bool,
+}
+
+impl MenuItem {
+    fn new(label: String, detail: String, checked: bool) -> Self {
+        MenuItem {
+            label,
+            detail,
+            checked,
+            value: String::new(),
+            submenu: false,
+            separator: false,
+        }
+    }
 }
 
 /// 开着的下拉菜单。
@@ -50,6 +71,8 @@ pub(crate) struct ChatMenu {
     pub items: Vec<MenuItem>,
     /// 没有项时显示的话（例如「正在加载模型…」）。
     pub empty: String,
+    /// 开着的二级菜单（思考强度），锚在弹出它的那一行上。
+    pub sub: Option<Box<ChatMenu>>,
 }
 
 impl ChatState {
@@ -78,7 +101,21 @@ impl ChatState {
             .or_else(|| self.models.iter().find(|m| m.is_default))
     }
 
-    /// 工具条上模型按钮的字：模型名。
+    /// 工具条上模型按钮的字：模型名，能选思考强度时后面跟着强度。
+    pub(crate) fn model_button(&self) -> String {
+        let model = self.model_label();
+        match self.effort().filter(|_| self.has_efforts()) {
+            Some(effort) => format!("{model} · {}", effort_label(&effort)),
+            None => model,
+        }
+    }
+
+    /// 现在的模型能选思考强度。
+    fn has_efforts(&self) -> bool {
+        self.model_info().is_some_and(|m| !m.efforts.is_empty())
+    }
+
+    /// 模型名。
     pub(crate) fn model_label(&self) -> String {
         match (self.model_info(), self.settings().model, &self.model) {
             (Some(info), _, _) if !info.name.is_empty() => info.name.clone(),
@@ -86,20 +123,6 @@ impl ChatState {
             (_, None, Some(model)) => model.clone(),
             _ => t!("agent-chat-model-default").to_owned(),
         }
-    }
-
-    /// 工具条上思考强度按钮的字；模型不能选思考强度时为 `None`（不显示按钮）。
-    pub(crate) fn effort_button(&self) -> Option<String> {
-        let info = self.model_info()?;
-        if info.efforts.is_empty() {
-            return None;
-        }
-        let effort = self.effort().unwrap_or_default();
-        Some(format!(
-            "{} {}",
-            t!("agent-chat-effort"),
-            effort_label(&effort)
-        ))
     }
 
     /// 现在的思考强度：选了的、Agent 说的、模型默认的。
@@ -169,6 +192,7 @@ impl App {
                 anchor,
                 items,
                 empty,
+                sub: None,
             });
         }
         self.request_redraw();
@@ -180,20 +204,44 @@ impl App {
             return;
         };
         let (items, empty) = self.agent_menu_items(kind);
+        let sub = (self.agent.chat.menu.as_ref())
+            .and_then(|m| m.sub.as_ref())
+            .map(|s| s.kind)
+            .map(|kind| self.agent_menu_items(kind));
         if let Some(menu) = self.agent.chat.menu.as_mut() {
             menu.items = items;
             menu.empty = empty;
+            if let (Some(open), Some((items, empty))) = (menu.sub.as_mut(), sub) {
+                open.items = items;
+                open.empty = empty;
+            }
         }
+    }
+
+    /// 点了菜单里弹出二级菜单的那一行（第 `index` 项）：开着时关掉，否则在旁边弹出。
+    fn toggle_agent_submenu(&mut self, index: usize) {
+        let anchor = self.agent_hit_rect(ChatHit::Pick(index));
+        let (items, empty) = self.agent_menu_items(MenuKind::Effort);
+        let Some(menu) = self.agent.chat.menu.as_mut() else {
+            return;
+        };
+        menu.sub = match (menu.sub.take(), anchor) {
+            (None, Some(anchor)) => Some(Box::new(ChatMenu {
+                kind: MenuKind::Effort,
+                anchor,
+                items,
+                empty,
+                sub: None,
+            })),
+            _ => None,
+        };
+        self.request_redraw();
     }
 
     /// 菜单 `kind` 的各项，和没有项时的话。
     fn agent_menu_items(&self, kind: MenuKind) -> (Vec<MenuItem>, String) {
         let chat = &self.agent.chat;
-        let item = |label: String, detail: String, checked: bool| MenuItem {
-            label,
-            detail,
-            checked,
-        };
+        let item = MenuItem::new;
         match kind {
             MenuKind::Agent => {
                 let items = (Backend::ALL.iter())
@@ -219,12 +267,20 @@ impl App {
             }
             MenuKind::Model => {
                 let current = chat.model_info().map(|m| m.id.clone());
-                let items = (chat.models.iter())
+                let mut items: Vec<MenuItem> = (chat.models.iter())
                     .map(|m| {
                         let checked = current.as_deref() == Some(m.id.as_str());
                         item(m.name.clone(), m.description.clone(), checked)
                     })
                     .collect();
+                // 分隔线下面：思考强度，点开二级菜单。
+                if chat.has_efforts() {
+                    let mut effort = item(t!("agent-chat-effort").to_owned(), String::new(), false);
+                    effort.value = chat.effort().map(|e| effort_label(&e)).unwrap_or_default();
+                    effort.submenu = true;
+                    effort.separator = true;
+                    items.push(effort);
+                }
                 (items, t!("agent-chat-models-loading").to_owned())
             }
             MenuKind::Effort => {
@@ -257,11 +313,31 @@ impl App {
 
     /// 选了开着的菜单里的第 `index` 项。
     pub(super) fn pick_agent_menu(&mut self, index: usize) {
+        let opens_sub = (self.agent.chat.menu.as_ref())
+            .and_then(|m| m.items.get(index))
+            .is_some_and(|i| i.submenu);
+        if opens_sub {
+            self.toggle_agent_submenu(index);
+            return;
+        }
         let Some(menu) = self.agent.chat.menu.take() else {
             return;
         };
+        self.apply_agent_menu(menu.kind, index);
+    }
+
+    /// 选了二级菜单里的第 `index` 项：选好就把两级菜单一起关掉。
+    pub(super) fn pick_agent_submenu(&mut self, index: usize) {
+        let Some(sub) = self.agent.chat.menu.take().and_then(|m| m.sub) else {
+            return;
+        };
+        self.apply_agent_menu(sub.kind, index);
+    }
+
+    /// 按菜单 `kind` 的第 `index` 项改设置。
+    fn apply_agent_menu(&mut self, kind: MenuKind, index: usize) {
         let chat = &mut self.agent.chat;
-        match menu.kind {
+        match kind {
             MenuKind::Agent => {
                 if let Some(&backend) = Backend::ALL.get(index) {
                     self.switch_agent(backend);
@@ -348,27 +424,27 @@ mod tests {
             name: id.to_uppercase(),
             description: String::new(),
             efforts: efforts.iter().map(|e| (*e).to_owned()).collect(),
-            default_effort: Some("medium")
-                .filter(|_| !efforts.is_empty())
-                .map(str::to_owned),
+            default_effort: (!efforts.is_empty()).then(|| "medium".to_owned()),
             is_default: default,
         }
     }
 
     #[test]
     fn the_choice_falls_back_to_what_the_agent_said_then_the_default() {
-        let mut chat = ChatState::default();
-        chat.backend = Backend::Codex;
-        chat.models = vec![model("a", &["low", "medium"], true), model("b", &[], false)];
+        let mut chat = ChatState {
+            backend: Backend::Codex,
+            models: vec![model("a", &["low", "medium"], true), model("b", &[], false)],
+            ..Default::default()
+        };
         // 没选、Agent 也没说：用默认的模型和它默认的强度。
         assert_eq!(chat.model_label(), "A");
         assert_eq!(chat.effort().as_deref(), Some("medium"));
-        assert!(chat.effort_button().is_some());
+        assert_eq!(chat.model_button(), "A · 中");
         // Agent 说了。
         chat.model = Some("b".into());
         chat.agent_effort = None;
         assert_eq!(chat.model_label(), "B");
-        assert!(chat.effort_button().is_none());
+        assert_eq!(chat.model_button(), "B");
         // 选了的优先。
         chat.settings_mut().model = Some("a".into());
         chat.settings_mut().effort = Some("low".into());

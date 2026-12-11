@@ -88,4 +88,4 @@ agent-effort-minimal = Minimal
 agent-effort-low = Low
 agent-effort-medium = Medium
 agent-effort-high = High
-agent-chat-effort = Thinking
+agent-chat-effort = Thinking level

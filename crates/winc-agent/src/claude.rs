@@ -35,6 +35,8 @@ pub(crate) const ARGS: &[&str] = &[
     "--include-partial-messages",
     "--permission-prompt-tool",
     "stdio",
+    // 让工具条能切到「全自动」（bypassPermissions）；只是允许切，启动时不开。
+    "--allow-dangerously-skip-permissions",
 ];
 
 /// `initialize` 控制请求的编号。

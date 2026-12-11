@@ -88,4 +88,4 @@ agent-effort-minimal = 最低
 agent-effort-low = 低
 agent-effort-medium = 中
 agent-effort-high = 高
-agent-chat-effort = 思考
+agent-chat-effort = 思考强度

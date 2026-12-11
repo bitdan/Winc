@@ -17,7 +17,7 @@ mod tools;
 
 pub(crate) use attach::Attachment;
 pub(crate) use mention::MENTION_ROWS;
-pub(crate) use options::{MenuKind, mode_label};
+pub(crate) use options::{ChatMenu, MenuKind, mode_label};
 pub(crate) use tools::Tool;
 
 use std::collections::VecDeque;
@@ -71,6 +71,8 @@ pub(crate) enum ChatHit {
     Menu(MenuKind),
     /// 选开着的菜单里第几项。
     Pick(usize),
+    /// 选二级菜单（思考强度）里第几项。
+    SubPick(usize),
     /// 发送；回答中是停止。
     Send,
     /// 新对话。
@@ -379,6 +381,7 @@ impl App {
                 }
             }
             ChatHit::Pick(index) => self.pick_agent_menu(index),
+            ChatHit::SubPick(index) => self.pick_agent_submenu(index),
             ChatHit::Send if self.agent.chat.busy() => self.stop_agent(),
             ChatHit::Send => self.send_agent_input(),
             ChatHit::New => self.new_agent_chat(),
@@ -669,7 +672,11 @@ impl App {
         }
         let hit = self.agent_chat_hit(x, y);
         // 菜单开着时，点菜单以外的地方只是关掉它（点别的弹出按钮则换成那个菜单）。
-        if !matches!(hit, Some(ChatHit::Pick(_) | ChatHit::Menu(_))) && self.close_agent_menu() {
+        if !matches!(
+            hit,
+            Some(ChatHit::Pick(_) | ChatHit::SubPick(_) | ChatHit::Menu(_))
+        ) && self.close_agent_menu()
+        {
             return true;
         }
         if let Some(hit) = hit {

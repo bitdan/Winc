@@ -9,7 +9,9 @@ use winc_i18n::t;
 
 use super::fields::{AREA_LINE, draw_area_field, wrap_area_field};
 use super::{field_box, ui_text_small};
-use crate::app::agent::chat::{ChatHit, Entry, EntryKind, MenuKind, approval_text, mode_label};
+use crate::app::agent::chat::{
+    ChatHit, ChatMenu, Entry, EntryKind, MenuKind, approval_text, mode_label,
+};
 use crate::app::{App, Focus};
 
 /// 顶上一行的高度。
@@ -273,14 +275,11 @@ fn draw_toolbar(app: &App, frame: &mut Frame<'_>, bar: Rect, hits: &mut Vec<(Rec
 
     // 左边：三个下拉，放不下的截短。
     let mode = mode_label(chat.mode().as_deref());
-    let mut buttons = vec![
+    let buttons = [
         (MenuKind::Agent, chat.backend.name().to_owned()),
         (MenuKind::Mode, mode),
-        (MenuKind::Model, chat.model_label()),
+        (MenuKind::Model, chat.model_button()),
     ];
-    if let Some(effort) = chat.effort_button() {
-        buttons.push((MenuKind::Effort, effort));
-    }
     let mut x = bar.x + 6.0;
     for (kind, label) in buttons {
         let room = (send.x - 6.0 - x - 22.0).max(0.0);
@@ -319,50 +318,143 @@ fn is_open_mode(mode: &str) -> bool {
     matches!(mode, "bypassPermissions" | "full-access")
 }
 
-/// 开着的下拉菜单：在按钮上方弹出，每项名字、说明，选中的打勾。
+/// 开着的下拉菜单：在按钮上方弹出，每项名字、说明，选中的打勾；有二级菜单时在旁边再弹一张。
 fn draw_menu(app: &App, frame: &mut Frame<'_>, area: Rect, hits: &mut Vec<(Rect, ChatHit)>) {
     let Some(menu) = &app.agent.chat.menu else {
         return;
     };
+    let card = menu_card(app, frame, menu, area, None);
+    let mut own = Vec::new();
+    draw_menu_items(app, frame, menu, card, ChatHit::Pick, &mut own);
+    // 菜单底下的东西点不到；各项先于整张卡片。
+    own.push((card, ChatHit::Menu(menu.kind)));
+    if let Some(sub) = &menu.sub {
+        let sub_card = menu_card(app, frame, sub, area, Some(card));
+        let mut sub_hits = Vec::new();
+        draw_menu_items(app, frame, sub, sub_card, ChatHit::SubPick, &mut sub_hits);
+        sub_hits.push((sub_card, ChatHit::Menu(menu.kind)));
+        sub_hits.append(&mut own);
+        own = sub_hits;
+    }
+    hits.splice(0..0, own);
+}
+
+/// 分隔线占的高度。
+const SEP_H: f32 = 9.0;
+
+/// 菜单每行的高度：有说明的两行字。
+fn menu_row_h(menu: &ChatMenu) -> f32 {
+    if menu.items.iter().any(|i| !i.detail.is_empty()) {
+        38.0
+    } else {
+        26.0
+    }
+}
+
+/// 画出菜单 `menu` 的卡片底，返回卡片的位置。`beside` 是它的上一级菜单：二级菜单贴在它旁边
+/// （右边放不下就放左边），底边和弹出它的那一行对齐。
+fn menu_card(
+    app: &App,
+    frame: &mut Frame<'_>,
+    menu: &ChatMenu,
+    area: Rect,
+    beside: Option<Rect>,
+) -> Rect {
+    let p = &*app.palette;
+    let row_h = menu_row_h(menu);
+    let lines = menu.items.len().max(1) as f32;
+    let seps = menu.items.iter().filter(|i| i.separator).count() as f32;
+    let full = lines * row_h + seps * SEP_H + 8.0;
+    let card = match beside {
+        None => {
+            let room = (menu.anchor.y - 4.0 - area.y - 4.0).max(row_h + 8.0);
+            let h = full.min(room);
+            let w = (area.w - 2.0 * PAD).min(300.0).max(menu.anchor.w);
+            let x = menu.anchor.x.min(area.right() - PAD - w).max(area.x + PAD);
+            Rect::new(x, menu.anchor.y - 4.0 - h, w, h)
+        }
+        Some(parent) => {
+            let w = 160.0_f32.min(area.w - 2.0 * PAD);
+            let right = parent.right() + 4.0;
+            let x = if right + w <= area.right() - 2.0 {
+                right
+            } else {
+                (parent.x - 4.0 - w).max(area.x + 2.0)
+            };
+            let h = full.min(area.h - 8.0);
+            let y = (menu.anchor.bottom() + 4.0 - h).max(area.y + 4.0);
+            Rect::new(x, y, w, h)
+        }
+    };
+    frame.rounded(card.inset(-1.0, -1.0), 7.0, p.border);
+    frame.rounded(card, 6.0, p.popup_bg);
+    card
+}
+
+/// 画菜单 `menu` 的各项，放进卡片 `card`；点第几项是 `pick(index)`。
+fn draw_menu_items(
+    app: &App,
+    frame: &mut Frame<'_>,
+    menu: &ChatMenu,
+    card: Rect,
+    pick: fn(usize) -> ChatHit,
+    hits: &mut Vec<(Rect, ChatHit)>,
+) {
     let p = &*app.palette;
     let size = app.fonts.ui_small;
     let small = Font::ui(size);
-    let with_detail = menu.items.iter().any(|i| !i.detail.is_empty());
-    let row_h = if with_detail { 38.0 } else { 26.0 };
-    let rows = menu.items.len().max(1);
-    let room = (menu.anchor.y - 4.0 - area.y - 4.0).max(row_h);
-    let shown = rows.min((room / row_h).floor().max(1.0) as usize);
-    let h = shown as f32 * row_h + 8.0;
-    let w = (area.w - 2.0 * PAD).min(300.0).max(menu.anchor.w);
-    let x = menu.anchor.x.min(area.right() - PAD - w).max(area.x + PAD);
-    let card = Rect::new(x, menu.anchor.y - 4.0 - h, w, h);
-    frame.rounded(card.inset(-1.0, -1.0), 7.0, p.border);
-    frame.rounded(card, 6.0, p.popup_bg);
-    // 菜单底下的东西点不到。
-    hits.push((card, ChatHit::Menu(menu.kind)));
+    let row_h = menu_row_h(menu);
     if menu.items.is_empty() {
         let base = (card.y + 4.0 + row_h / 2.0 + size * 0.36).round();
         frame.text(small, (card.x + 12.0, base), &menu.empty, p.text_dim, card);
         return;
     }
+    let open_sub = menu.sub.is_some();
     let (mx, my) = app.mouse_position();
-    let mut picks = Vec::new();
-    for (index, item) in menu.items.iter().enumerate().take(shown) {
-        let row = Rect::new(
-            card.x + 4.0,
-            card.y + 4.0 + index as f32 * row_h,
-            card.w - 8.0,
-            row_h,
-        );
-        if row.contains(mx, my) {
+    let mut y = card.y + 4.0;
+    for (index, item) in menu.items.iter().enumerate() {
+        if item.separator {
+            let line = (y + SEP_H / 2.0).round();
+            frame.rect(Rect::new(card.x + 8.0, line, card.w - 16.0, 1.0), p.border);
+            y += SEP_H;
+        }
+        if y + row_h > card.bottom() - 3.5 {
+            break;
+        }
+        let row = Rect::new(card.x + 4.0, y, card.w - 8.0, row_h);
+        y += row_h;
+        if row.contains(mx, my) || (item.submenu && open_sub) {
             frame.rounded(row, 4.0, p.hover);
         }
-        let text_w = row.w - 34.0;
         let (name_base, detail_base) = if item.detail.is_empty() {
             ((row.y + row.h / 2.0 + size * 0.36).round(), 0.0)
         } else {
             ((row.y + 15.0).round(), (row.y + 31.0).round())
         };
+        // 右边：现值和 ›，或者打勾。
+        let mut right = row.right() - 8.0;
+        if item.submenu {
+            let center = (right - 4.0, row.y + row.h / 2.0);
+            let arrow = crate::icons::Direction::Right;
+            crate::icons::chevron(frame, center, 7.0, arrow, p.text_dim, card);
+            right -= 14.0;
+            if !item.value.is_empty() {
+                let w = frame.measure(small, &item.value);
+                frame.text(
+                    small,
+                    (right - w, name_base),
+                    &item.value,
+                    p.text_muted,
+                    card,
+                );
+                right -= w + 8.0;
+            }
+        } else if item.checked {
+            let center = (right - 6.0, row.y + row.h / 2.0);
+            crate::icons::check(frame, center, 12.0, p.accent, card);
+            right -= 18.0;
+        }
+        let text_w = (right - row.x - 10.0).max(0.0);
         let name = ellipsize(frame, small, &item.label, text_w);
         let font = if item.checked { small.bold() } else { small };
         frame.text(font, (row.x + 10.0, name_base), &name, p.text, card);
@@ -376,16 +468,7 @@ fn draw_menu(app: &App, frame: &mut Frame<'_>, area: Rect, hits: &mut Vec<(Rect,
                 card,
             );
         }
-        if item.checked {
-            let center = (row.right() - 14.0, row.y + row.h / 2.0);
-            crate::icons::check(frame, center, 12.0, p.accent, card);
-        }
-        picks.push((row, ChatHit::Pick(index)));
-    }
-    // 各项先于整张卡片。
-    let at = hits.len() - 1;
-    for pick in picks.into_iter().rev() {
-        hits.insert(at, pick);
+        hits.push((row, pick(index)));
     }
 }
 
