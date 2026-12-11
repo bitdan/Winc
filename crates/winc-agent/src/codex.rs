@@ -61,6 +61,8 @@ pub(crate) struct Session {
     changes: HashMap<String, Vec<FileChange>>,
     /// 等待答复的问题：请求编号（紧凑的 JSON）→ 各问题的编号。
     questions: HashMap<String, Vec<String>>,
+    /// 最近一次回答里带的问题的标题（答复时写进用户的话）。
+    asked_async: Vec<String>,
 }
 
 impl Session {
@@ -337,7 +339,13 @@ impl Session {
         let field = |key: &str| item.get(key).and_then(Json::as_str).unwrap_or("");
         let id = field("id").to_owned();
         match (field("type"), done) {
-            ("agentMessage", true) => out.events.push(Event::MessageDone),
+            ("agentMessage", true) => {
+                out.events.push(Event::MessageDone);
+                if let Some(question) = async_question(item) {
+                    self.asked_async = question.items.iter().map(|q| q.key.clone()).collect();
+                    out.events.push(Event::Question(question));
+                }
+            }
             ("reasoning", false) => out.events.push(Event::Thinking(String::new())),
             ("reasoning", true) => out.events.push(Event::ThinkingDone),
             ("commandExecution", false) => out.events.push(Event::Command(field("command").into())),
@@ -443,6 +451,54 @@ impl Session {
             items,
         }));
     }
+}
+
+/// 回答里带的问题（`delivery` 为 `async` 的回答的 `questions`：标题和可选的答案）。这种问题不等
+/// 答复，答案是用户接着说的话；编号记为 `null`，答复时见 [`Session::answer`]。
+fn async_question(item: &Json) -> Option<Question> {
+    let questions = item.get("questions").and_then(Json::as_array)?;
+    let items: Vec<QuestionItem> = (questions.iter())
+        .map(|q| {
+            let title = q
+                .get("title")
+                .and_then(Json::as_str)
+                .unwrap_or("")
+                .to_owned();
+            QuestionItem {
+                header: String::new(),
+                question: title.clone(),
+                options: (q
+                    .get("options")
+                    .and_then(Json::as_array)
+                    .unwrap_or(&[])
+                    .iter())
+                .filter_map(Json::as_str)
+                .map(|label| QuestionOption {
+                    label: label.to_owned(),
+                    description: String::new(),
+                })
+                .collect(),
+                multi: false,
+                other: true,
+                key: title,
+            }
+        })
+        .collect();
+    (!items.is_empty()).then_some(Question {
+        id: Json::Null,
+        items,
+    })
+}
+
+/// 回答里带的问题的答复：只有一个问题时就是答案，几个问题时每行「问题：答案」。
+fn async_answer(titles: &[String], answers: &[Vec<String>]) -> String {
+    if answers.len() == 1 {
+        return answers[0].join("、");
+    }
+    (titles.iter().zip(answers))
+        .map(|(title, answer)| format!("{title}：{}", answer.join("、")))
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// 历史会话最多列这么多个。
@@ -598,6 +654,24 @@ impl Protocol for Session {
     }
 
     fn answer(&mut self, id: &Json, answers: Option<Vec<Vec<String>>>) -> Vec<String> {
+        // 回答里带的问题：答案作为用户的话发出，这一轮还没结束时插进这一轮（`turn/steer`）。
+        if *id == Json::Null {
+            let Some(answers) = answers else {
+                return Vec::new();
+            };
+            let text = async_answer(&self.asked_async, &answers);
+            return match (self.thread.clone(), self.turn.clone()) {
+                (Some(thread), Some(turn)) => {
+                    let params = Json::object([
+                        ("threadId", Json::String(thread)),
+                        ("input", Json::Array(vec![user_input(&Input::Text(text))])),
+                        ("expectedTurnId", Json::String(turn)),
+                    ]);
+                    vec![self.request("turn/steer", params, Pending::Other)]
+                }
+                _ => self.ask(vec![Input::Text(text)]),
+            };
+        }
         let keys = self.questions.remove(&id.compact()).unwrap_or_default();
         let given = (keys.into_iter().zip(answers.unwrap_or_default()))
             .map(|(key, picked)| {

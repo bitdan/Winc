@@ -305,3 +305,27 @@ fn reasoning_and_user_input_requests() {
         r#"{"id":7,"result":{"answers":{"color":{"answers":["Red"]},"name":{"answers":["Ann"]}}}}"#
     );
 }
+
+#[test]
+fn async_questions_are_answered_by_steering_the_turn() {
+    let mut session = opened();
+    ready(&mut session);
+    session.ask(vec![Input::Text("ask me".into())]);
+    session.handle(r#"{"method":"turn/started","params":{"turn":{"id":"u1"}}}"#);
+    let said = session.handle(
+        r#"{"method":"item/completed","params":{"item":{"type":"agentMessage","id":"m","text":"Red or blue?","delivery":"async","questions":[{"title":"Red or blue?","options":["Red","Blue"]}]}}}"#,
+    );
+    let Some(Event::Question(question)) = said.events.get(1) else {
+        panic!("{said:?}");
+    };
+    assert_eq!(question.id, Json::Null);
+    assert_eq!(question.items[0].options[1].label, "Blue");
+    let sent = session.answer(&question.id, Some(vec![vec!["Blue".into()]]));
+    assert!(sent[0].contains(r#""method":"turn/steer""#), "{}", sent[0]);
+    assert!(sent[0].contains(r#""expectedTurnId":"u1""#) && sent[0].contains(r#""text":"Blue""#));
+    // 这一轮结束了就另起一轮；跳过不发东西。
+    session.handle(r#"{"method":"turn/completed","params":{"turn":{"status":"completed"}}}"#);
+    let sent = session.answer(&Json::Null, Some(vec![vec!["Red".into()]]));
+    assert!(sent[0].contains(r#""method":"turn/start""#), "{}", sent[0]);
+    assert!(session.answer(&Json::Null, None).is_empty());
+}
