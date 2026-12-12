@@ -7,10 +7,11 @@
 use std::path::{Path, PathBuf};
 
 use winc_agent::chat::{FileChange, unpatch};
+use winc_backend::fs;
 use winc_editor::diff_view::{DiffSide, DiffView};
 use winc_i18n::t;
 
-use super::{ChatState, EntryKind, short_command};
+use super::{ChatState, EntryKind};
 use crate::app::App;
 
 /// 工具块的输出最多显示这么多行。
@@ -49,6 +50,25 @@ pub(crate) struct SessionChange {
     pub deleted: usize,
     /// 这个文件是本次会话新建的。
     pub created: bool,
+    /// 最近一次写入后的磁盘状态。无法核实或两次改动不连续时为 `None`，禁止丢弃。
+    after: Option<FileSnapshot>,
+}
+
+/// 空文件、已删除的文件和无法读取的文件必须区分开。
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum FileSnapshot {
+    Text(String),
+    Missing,
+}
+
+impl FileSnapshot {
+    fn read(path: &Path) -> Option<Self> {
+        match fs::symlink_metadata(path) {
+            Ok(info) if info.is_file() => fs::read_to_string(path).ok().map(Self::Text),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(Self::Missing),
+            _ => None,
+        }
+    }
 }
 
 impl ChatState {
@@ -62,24 +82,45 @@ impl ChatState {
     }
 
     /// 记下改过的文件；已经记过的保留第一次的原文，行数累加。
-    fn record_change(
-        &mut self,
-        path: &Path,
-        original: Option<String>,
-        (added, deleted): (usize, usize),
-    ) {
+    fn record_change(&mut self, path: &Path, edit: &FileChange, (added, deleted): (usize, usize)) {
+        let after = FileSnapshot::read(path).filter(|state| match state {
+            FileSnapshot::Missing => edit.kind == "delete",
+            FileSnapshot::Text(_) if edit.kind == "delete" => false,
+            FileSnapshot::Text(text) => match (&edit.written, &edit.original) {
+                (Some(written), _) => written == text,
+                (None, _) if edit.kind == "add" => false,
+                // 同时拿到原文和补丁时，补丁以外的内容也必须对得上。
+                (None, Some(original)) if edit.diff.starts_with("@@ ") => {
+                    unpatch(text, &edit.diff).as_ref() == Some(original)
+                }
+                _ => true,
+            },
+        });
+        let original = edit.original.clone().or_else(|| {
+            let now = match after.as_ref()? {
+                FileSnapshot::Text(text) => text.as_str(),
+                FileSnapshot::Missing => "",
+            };
+            unpatch(now, &edit.diff)
+        });
+        let created = edit.kind == "add" && edit.original.as_deref() == Some("");
         match self.changes.iter_mut().find(|c| c.path == path) {
             Some(change) => {
-                if change.original.is_none() {
-                    change.original = original;
-                }
+                // 用户可能在两次 Agent 写入中间保存过。后来的写入不能抹掉这个冲突。
+                let continuous = match &change.after {
+                    Some(FileSnapshot::Text(text)) => !created && original.as_ref() == Some(text),
+                    Some(FileSnapshot::Missing) => created,
+                    None => false,
+                };
+                change.after = if continuous { after } else { None };
                 change.added += added;
                 change.deleted += deleted;
             }
             None => self.changes.push(SessionChange {
                 path: path.to_path_buf(),
-                created: original.as_deref() == Some(""),
+                created,
                 original,
+                after,
                 added,
                 deleted,
             }),
@@ -89,7 +130,7 @@ impl ChatState {
 }
 
 /// 截到 [`DETAIL_LINES`] 行。
-fn clip_lines(text: &str) -> String {
+pub(super) fn clip_lines(text: &str) -> String {
     let lines: Vec<&str> = text.trim_end().lines().collect();
     if lines.len() <= DETAIL_LINES {
         return lines.join("\n");
@@ -106,10 +147,14 @@ fn clip_lines(text: &str) -> String {
 fn counts(diff: &str) -> (usize, usize) {
     let mut added = 0;
     let mut deleted = 0;
+    // 统一格式只统计段内的行，整文件新增和删除没有文件头。
+    let mut content = !diff.lines().any(|line| line.starts_with("@@ "));
     for line in diff.lines() {
-        if line.starts_with('+') && !line.starts_with("+++") {
+        if line.starts_with("@@ ") {
+            content = true;
+        } else if content && line.starts_with('+') {
             added += 1;
-        } else if line.starts_with('-') && !line.starts_with("---") {
+        } else if content && line.starts_with('-') {
             deleted += 1;
         }
     }
@@ -117,33 +162,6 @@ fn counts(diff: &str) -> (usize, usize) {
 }
 
 impl App {
-    /// 命令跑完了。
-    pub(super) fn agent_command_done(
-        &mut self,
-        command: &str,
-        exit: Option<i64>,
-        status: &str,
-        output: &str,
-    ) {
-        let ok = status != "failed" && status != "declined" && exit.is_none_or(|c| c == 0);
-        let result = match (status, exit) {
-            ("declined", _) => t!("agent-chat-declined").to_owned(),
-            (_, Some(code)) => t!("agent-chat-exit-code", code = code),
-            ("failed", None) => t!("agent-chat-failed").to_owned(),
-            _ => String::new(),
-        };
-        self.agent.chat.push_tool(Tool {
-            title: format!("$ {}", short_command(command)),
-            result,
-            ok,
-            detail: clip_lines(output),
-            diff: false,
-            file: None,
-            open: false,
-            thinking: false,
-        });
-    }
-
     /// 用完了一个别的工具。
     pub(super) fn agent_step_done(&mut self, text: String, ok: bool, output: &str) {
         let result = if ok {
@@ -167,17 +185,10 @@ impl App {
     pub(super) fn agent_files_changed(&mut self, changes: &[FileChange]) {
         for change in changes {
             let path = self.agent_change_path(&change.path);
-            let original = match &change.original {
-                Some(text) => Some(text.clone()),
-                // 只有差异：从现在的内容倒推（文件已经改完了）。
-                None => winc_backend::fs::read_to_string(&path)
-                    .ok()
-                    .and_then(|now| unpatch(&now, &change.diff)),
-            };
             let (added, deleted) = counts(&change.diff);
             self.agent
                 .chat
-                .record_change(&path, original, (added, deleted));
+                .record_change(&path, change, (added, deleted));
             let verb = match change.kind.as_str() {
                 "add" => t!("agent-chat-tool-add"),
                 "delete" => t!("agent-chat-tool-delete"),
@@ -304,26 +315,48 @@ impl App {
         self.request_redraw();
     }
 
-    /// 丢弃第 `index` 个改动：文件恢复成本次会话改之前的内容，新建的文件删掉。不知道原文的
-    /// 不动。返回是否丢弃了。
+    /// 只丢弃能确认是 Agent 写入的改动，跳过的文件留在列表里。
     pub(super) fn discard_agent_change(&mut self, index: usize) -> bool {
-        let Some(change) = self.agent.chat.changes.get(index).cloned() else {
+        let Some(change) = self.agent.chat.changes.get(index) else {
             return false;
         };
+        let name = self.agent_display_path(&change.path);
+        let document_path = self.editor.document_path(&change.path);
+        if self
+            .editor
+            .documents
+            .iter()
+            .any(|doc| doc.path.as_deref() == Some(document_path.as_path()) && doc.is_dirty())
+        {
+            self.flash(t!("agent-chat-discard-unsaved", name = name.as_str()));
+            return false;
+        }
         let Some(original) = &change.original else {
-            let name = winc_editor::display_name(&change.path).into_owned();
             self.flash(t!("agent-chat-no-original", name = name.as_str()));
             return false;
         };
-        let result = if change.created {
-            match winc_backend::fs::remove_file(&change.path) {
-                Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
-                _ => Ok(()),
-            }
-        } else {
-            winc_backend::fs::write(&change.path, original)
+        let (Some(after), Some(now)) = (&change.after, FileSnapshot::read(&change.path)) else {
+            self.flash(t!("agent-chat-discard-unverified", name = name.as_str()));
+            return false;
         };
-        // 打开着的文档由文件监视重新读取；有未保存的修改时照常提示冲突。
+        if *after != now {
+            self.flash(t!("agent-chat-discard-changed", name = name.as_str()));
+            return false;
+        }
+        let result = match (change.created, after) {
+            (true, FileSnapshot::Text(_)) => fs::remove_file(&change.path),
+            (true, FileSnapshot::Missing) => Ok(()),
+            // 即使在检查之后又有人创建了同名文件，也不能覆盖。
+            (false, FileSnapshot::Missing) => fs::create_new(&change.path, original.as_bytes()),
+            (false, FileSnapshot::Text(_)) => {
+                fs::save(&change.path, &fs::SaveOptions::default(), |out| {
+                    out.write_all(original.as_bytes())
+                })
+                .map(|_| ())
+                .map_err(std::io::Error::other)
+            }
+        };
+        // 已打开的干净文档由文件监视重新读取。
         match result {
             Ok(()) => {
                 self.agent.chat.changes.remove(index);
@@ -331,7 +364,6 @@ impl App {
                 true
             }
             Err(e) => {
-                let name = self.agent_display_path(&change.path);
                 let error = e.to_string();
                 self.flash(t!(
                     "agent-chat-discard-failed",
@@ -369,25 +401,16 @@ impl App {
 }
 
 #[cfg(test)]
+mod discard_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn counts_skip_headers() {
         assert_eq!(counts("--- a\n+++ b\n@@ -1 +1 @@\n-x\n+y\n+z"), (2, 1));
-    }
-
-    #[test]
-    fn the_first_original_is_kept() {
-        let mut chat = ChatState::default();
-        let path = Path::new("F:/w/a.rs");
-        chat.record_change(path, None, (1, 0));
-        chat.record_change(path, Some("v1".into()), (2, 1));
-        chat.record_change(path, Some("v2".into()), (0, 3));
-        assert_eq!(chat.changes.len(), 1);
-        let change = &chat.changes[0];
-        assert_eq!(change.original.as_deref(), Some("v1"));
-        assert_eq!((change.added, change.deleted), (3, 4));
-        assert!(!change.created);
+        assert_eq!(counts("@@ -1 +1 @@\n---comment\n+++i"), (1, 1));
+        assert_eq!(counts("+++i\n+"), (2, 0));
     }
 }

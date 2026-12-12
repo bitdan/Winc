@@ -10,7 +10,9 @@
 //!
 //! 第一次提问时才启动 Agent 的进程，跟着设置 `agent.enabled`：关掉时停下。
 
+mod activity;
 mod attach;
+mod flow;
 mod mention;
 mod models;
 mod options;
@@ -66,6 +68,8 @@ pub(crate) enum EntryKind {
     User,
     /// Agent 的回答。
     Agent,
+    /// Codex 的实施计划，正文与进度条分开显示。
+    Proposal,
     /// 过程：运行的命令、用的工具、审批的结果。
     Note,
     /// 工具块，见 [`tools::Tool`]。
@@ -87,6 +91,14 @@ pub(crate) enum ChatHit {
     Strip(Strip),
     /// 发送；回答中是停止。
     Send,
+    Steer,
+    Queue,
+    RemoveNext,
+    SendNext,
+    RetryOpen,
+    FreshSession,
+    RevisePlan,
+    ExecutePlan,
     /// 新对话。
     New,
     /// 点开或收起第几段的工具块。
@@ -111,12 +123,8 @@ pub(crate) enum ChatHit {
     Detach(usize),
     /// 跟着编辑器的附件不再带上。
     DismissLive,
-    /// 允许最前面的审批。
-    Allow,
-    /// 审批卡片的「总是允许」（Codex 为「这次会话都允许」）。
-    AlwaysAllow,
-    /// 拒绝最前面的审批。
-    Deny,
+    /// 审批卡片上实际提供的答复。
+    Approve(Decision),
     /// 问题卡片上第几个答案。
     Choose(usize),
     /// 多选的问题点「确定」。
@@ -132,6 +140,7 @@ pub(crate) struct ChatState {
     pub backend: Backend,
     /// 运行中的会话；还没提问或已退出时为 `None`。
     chat: Option<Chat>,
+    pub flow: flow::Flow,
     /// 辅助栏里有这个标签。
     pub open: bool,
     /// 标签正在显示。
@@ -152,6 +161,8 @@ pub(crate) struct ChatState {
     pub questions: VecDeque<Asking>,
     /// 正在写的思考块：第几段、什么时候开始的。
     pub thinking: Option<(usize, std::time::Instant)>,
+    /// 尚未完成的工具，按条目编号查找对应的工具块。
+    live_commands: std::collections::HashMap<String, activity::LiveCommand>,
     /// Agent 用的模型；会话建立后才知道。
     pub model: Option<String>,
     /// 上一帧画出的可点的地方。
@@ -212,6 +223,7 @@ impl Default for ChatState {
         Self {
             backend: Backend::Claude,
             chat: None,
+            flow: flow::Flow::default(),
             open: false,
             in_panel: false,
             right: true,
@@ -222,6 +234,7 @@ impl Default for ChatState {
             approvals: VecDeque::new(),
             questions: VecDeque::new(),
             thinking: None,
+            live_commands: Default::default(),
             model: None,
             hits: Vec::new(),
             transcript: Rect::new(0.0, 0.0, 0.0, 0.0),
@@ -256,7 +269,7 @@ impl Default for ChatState {
 impl ChatState {
     /// 是否正在回答。
     pub(crate) fn busy(&self) -> bool {
-        self.chat.as_ref().is_some_and(Chat::busy)
+        self.flow.in_turn || self.chat.as_ref().is_some_and(Chat::busy)
     }
 
     /// 在对话末尾加一段。
@@ -284,9 +297,15 @@ impl ChatState {
 
     /// 结束当前会话（换 Agent、新对话、设置关掉）。
     fn stop(&mut self) {
+        self.finish_commands();
+        self.flow.stop();
+        for agent in &mut self.agents {
+            agent.done.get_or_insert(false);
+        }
         self.chat = None;
         self.approvals.clear();
         self.questions.clear();
+        self.invalidate_request_hits();
         self.thought();
         self.model = None;
     }
@@ -331,7 +350,7 @@ impl App {
     /// 面板显示出来、换了 Agent 时：先显示上次记下的模型列表，在后台启动会话（只握手，不提问），
     /// 模型菜单和第一次提问就不用等 Agent 启动。
     fn warm_agent_chat(&mut self) {
-        if !self.agent_wanted() || self.agent.chat.chat.is_some() {
+        if !self.agent_wanted() || self.agent.chat.chat.is_some() || self.agent.chat.flow.failed {
             return;
         }
         if !self.agent.chat.models_fresh {
@@ -385,8 +404,12 @@ impl App {
 
     /// 「Agent：停止回答」。
     pub(in crate::app) fn stop_agent(&mut self) {
+        self.agent.chat.flow.pause();
         match &self.agent.chat.chat {
-            Some(chat) if chat.busy() => chat.interrupt(),
+            Some(chat) if chat.busy() => {
+                chat.interrupt();
+                self.agent.chat.clear_turn_requests();
+            }
             _ => self.flash(t!("agent-chat-not-busy")),
         }
     }
@@ -398,13 +421,10 @@ impl App {
             return;
         }
         chat.backend = backend;
-        chat.session = None;
+        chat.reset_conversation();
         chat.load_cached_models();
         chat.agent_mode = None;
         chat.agent_effort = None;
-        chat.plan.clear();
-        chat.agents.clear();
-        chat.strip = None;
         if chat.chat.is_some() || !chat.entries.is_empty() {
             chat.stop();
             chat.push(
@@ -423,12 +443,9 @@ impl App {
     fn new_agent_chat(&mut self) {
         let chat = &mut self.agent.chat;
         chat.stop();
-        chat.session = None;
+        chat.reset_conversation();
         chat.entries.clear();
         chat.sel = None;
-        chat.plan.clear();
-        chat.agents.clear();
-        chat.strip = None;
         chat.scroll = 0.0;
         chat.follow = true;
         self.save_agent_session(None);
@@ -443,6 +460,9 @@ impl App {
             let block = match entry.kind {
                 EntryKind::User => format!("## {}\n\n{}\n\n", t!("agent-chat-you"), entry.text),
                 EntryKind::Agent => format!("## {}\n\n{}\n\n", chat.backend.name(), entry.text),
+                EntryKind::Proposal => {
+                    format!("## {}\n\n{}\n\n", t!("agent-chat-proposal"), entry.text)
+                }
                 EntryKind::Note | EntryKind::Error => format!("> {}\n\n", entry.text),
                 EntryKind::Tool => match &entry.tool {
                     Some(tool) if !tool.detail.is_empty() => format!(
@@ -476,7 +496,23 @@ impl App {
             ChatHit::Pick(index) => self.pick_agent_menu(index),
             ChatHit::SubPick(index) => self.pick_agent_submenu(index),
             ChatHit::Send if self.agent.chat.busy() => self.stop_agent(),
-            ChatHit::Send => self.send_agent_input(),
+            ChatHit::Send | ChatHit::Queue => self.send_agent_input(false),
+            ChatHit::Steer => self.send_agent_input(true),
+            ChatHit::RevisePlan => self.act_on_proposal(false),
+            ChatHit::ExecutePlan => self.act_on_proposal(true),
+            ChatHit::RetryOpen => self.retry_agent_open(false),
+            ChatHit::FreshSession => self.retry_agent_open(true),
+            ChatHit::RemoveNext => self.agent.chat.flow.remove_next(),
+            ChatHit::SendNext => {
+                if self.agent.chat.flow.can_resume()
+                    && !self.agent.chat.busy()
+                    && (self.agent.chat.chat.is_some() || self.start_agent_chat(None))
+                {
+                    self.agent.chat.flow.send_one();
+                    self.flush_agent_queue();
+                }
+            }
+            ChatHit::New if self.agent.chat.flow.failed => self.retry_agent_open(true),
             ChatHit::New => self.new_agent_chat(),
             ChatHit::Toggle(index) => self.toggle_agent_tool(index),
             ChatHit::Diff(index) => self.open_agent_tool_diff(index),
@@ -492,12 +528,13 @@ impl App {
             ChatHit::Mention(index) => self.accept_agent_mention(index),
             ChatHit::Detach(index) => self.detach_agent(index),
             ChatHit::DismissLive => self.dismiss_agent_live(),
-            ChatHit::Allow => self.answer_agent_approval(Decision::Allow),
-            ChatHit::AlwaysAllow => self.answer_agent_approval(Decision::AllowAndRemember),
-            ChatHit::Deny => self.answer_agent_approval(Decision::Deny),
+            ChatHit::Approve(decision) => self.answer_agent_approval(decision),
             ChatHit::Choose(i) => self.choose_agent_option(i),
             ChatHit::ConfirmChoice => self.confirm_agent_options(),
-            ChatHit::SkipQuestion => self.skip_agent_question(),
+            ChatHit::SkipQuestion => {
+                self.skip_agent_question();
+                self.flush_agent_queue();
+            }
         }
         self.request_redraw();
     }
@@ -521,7 +558,7 @@ impl App {
             Key::Named(NamedKey::Enter) if shift => {
                 self.edit_field(|f| f.insert("\n"));
             }
-            Key::Named(NamedKey::Enter) => self.send_agent_input(),
+            Key::Named(NamedKey::Enter) => self.send_agent_input(cmd && self.agent.chat.busy()),
             Key::Named(NamedKey::Escape) => {
                 self.ime.field_preedit.clear();
                 if self.editor.active.is_some() {
@@ -539,7 +576,7 @@ impl App {
     }
 
     /// 把输入框里的问题发出去，连同选中的代码（或当前的图片）。
-    fn send_agent_input(&mut self) {
+    fn send_agent_input(&mut self, steer: bool) {
         let text = self.agent.chat.input.text().trim().to_owned();
         if text.is_empty() {
             return;
@@ -549,8 +586,12 @@ impl App {
             self.agent.chat.input.set_text("");
             return;
         }
-        if self.agent.chat.busy() {
+        if self.agent.chat.busy() && self.agent.chat.backend != Backend::Codex {
             self.flash(t!("agent-chat-busy"));
+            return;
+        }
+        if self.agent.chat.flow.failed {
+            self.retry_agent_open(false);
             return;
         }
         let attachments = self.agent_attachments_to_send();
@@ -559,6 +600,19 @@ impl App {
         let labels: Vec<String> = (attachments.iter())
             .map(|a| self.attachment_label(a))
             .collect();
+        let mut input = vec![Input::Text(message)];
+        input.extend(images.into_iter().map(Input::Image));
+        if steer
+            && !self
+                .agent
+                .chat
+                .chat
+                .as_ref()
+                .is_some_and(|session| session.steer(&input))
+        {
+            self.flash(t!("agent-chat-not-steerable"));
+            return;
+        }
         if self.agent.chat.chat.is_none() && !self.start_agent_chat(None) {
             return;
         }
@@ -572,12 +626,16 @@ impl App {
         if !labels.is_empty() {
             shown.push_str(&format!("\n\n↳ {}", labels.join(" · ")));
         }
-        chat.push(EntryKind::User, shown);
-
-        let mut input = vec![Input::Text(message)];
-        input.extend(images.into_iter().map(Input::Image));
-        if let Some(session) = &chat.chat {
-            session.ask(input);
+        if steer {
+            chat.push(EntryKind::User, shown);
+        } else if chat.backend == Backend::Codex {
+            chat.flow.enqueue(shown, input);
+            self.flush_agent_queue();
+        } else {
+            chat.push(EntryKind::User, shown);
+            if let Some(session) = &chat.chat {
+                session.ask(input);
+            }
         }
         self.request_redraw();
     }
@@ -601,13 +659,19 @@ impl App {
             .then(|| self.agent.chat.session.clone())
             .flatten();
         let resume = resume.or(continued.as_deref());
+        let flow = &mut self.agent.chat.flow;
+        flow.resume = resume.map(str::to_owned);
+        flow.restore_history = resume.is_some() && self.agent.chat.session.is_none();
         let settings = self.agent.chat.settings();
         match Chat::start(backend, &cwd, &settings, resume, wake) {
             Ok(chat) => {
+                self.agent.chat.flow.opening = backend == Backend::Codex;
+                self.agent.chat.flow.failed = false;
                 self.agent.chat.chat = Some(chat);
                 true
             }
             Err(e) => {
+                self.agent.chat.flow.failed = backend == Backend::Codex;
                 let error = e.to_string();
                 let message = t!(
                     "agent-chat-start-failed",
@@ -631,6 +695,12 @@ impl App {
         }
         for event in events {
             self.agent_chat_event(event);
+            if self.agent.chat.chat.is_none() {
+                break;
+            }
+        }
+        if !self.agent.chat.flow.waiting.is_empty() {
+            self.flush_agent_queue();
         }
     }
 
@@ -640,7 +710,8 @@ impl App {
         if matches!(
             event,
             Event::Text(_)
-                | Event::Command(_)
+                | Event::Proposal { .. }
+                | Event::ToolActivity { .. }
                 | Event::CommandDone { .. }
                 | Event::Step { .. }
                 | Event::Files(_)
@@ -652,37 +723,74 @@ impl App {
             chat.thought();
         }
         match event {
-            Event::Ready { model } => chat.model = Some(model).filter(|m| !m.is_empty()),
+            Event::Ready { model } => {
+                chat.flow.opening = false;
+                chat.model = Some(model).filter(|m| !m.is_empty());
+            }
+            Event::OpenFailed(error) => {
+                chat.stop();
+                chat.flow.failed = true;
+                chat.push(
+                    EntryKind::Error,
+                    t!("agent-chat-open-failed", error = error),
+                );
+            }
+            Event::InputRejected { input, error } => chat.rejected(input, &error),
+            Event::Proposal { id, text, done } => chat.propose(&id, &text, done),
             Event::Models(models) => {
                 chat.fresh_models(models);
                 self.refresh_agent_menu();
             }
             Event::Mode(mode) => chat.agent_mode = Some(mode),
             Event::Effort(effort) => chat.agent_effort = Some(effort),
-            Event::TurnStarted | Event::Command(_) => {}
+            Event::TurnStarted => chat.flow.begin_turn(),
             Event::Text(text) => chat.append_answer(&text),
             Event::Thinking(text) => chat.think(&text),
             Event::ThinkingDone => chat.thought(),
             Event::Question(question) => self.agent_question(question),
+            Event::Resolved(id) => chat.resolve_request(&id),
+            Event::SecretSkipped => chat.push(EntryKind::Note, t!("agent-chat-secret-skipped")),
+            Event::ApprovalUnsupported => {
+                chat.push(EntryKind::Note, t!("agent-chat-approval-unsupported"));
+            }
             // 下一段回答另起：中间可能隔着工具。
             Event::MessageDone => chat.push(EntryKind::Note, String::new()),
+            Event::ToolActivity {
+                id,
+                action,
+                outcome,
+            } => chat.tool_activity(id, action, outcome),
+            Event::CommandDelta { id, delta } => chat.command_delta(&id, &delta),
             Event::CommandDone {
                 command,
                 exit,
                 status,
                 output,
-            } => self.agent_command_done(&command, exit, &status, &output),
+            } => chat.tool_activity(
+                String::new(),
+                winc_agent::chat::ToolAction::Command(command),
+                Some(winc_agent::chat::ToolOutcome {
+                    exit,
+                    status,
+                    output,
+                }),
+            ),
             Event::Step { text, ok, output } => self.agent_step_done(text, ok, &output),
             Event::Files(changes) => self.agent_files_changed(&changes),
             Event::Approval(approval) => chat.approvals.push_back(approval),
-            Event::TurnDone { status, error } => match (status.as_str(), error) {
-                ("interrupted", _) => chat.push(EntryKind::Note, t!("agent-chat-interrupted")),
-                (_, Some(error)) => chat.push(
-                    EntryKind::Error,
-                    t!("agent-chat-turn-failed", error = error),
-                ),
-                _ => {}
-            },
+            Event::TurnDone { status, error } => {
+                chat.finish_commands();
+                chat.clear_turn_requests();
+                chat.finish_turn(&status);
+                match (status.as_str(), error) {
+                    ("interrupted", _) => chat.push(EntryKind::Note, t!("agent-chat-interrupted")),
+                    (_, Some(error)) => chat.push(
+                        EntryKind::Error,
+                        t!("agent-chat-turn-failed", error = error),
+                    ),
+                    _ => {}
+                }
+            }
             Event::Retrying(error) => {
                 let agent = chat.backend.name();
                 self.flash(t!("agent-chat-retrying", agent = agent, error = error));
@@ -699,7 +807,10 @@ impl App {
             Event::SubAgent { id, title, done } => chat.agent_run(id, title, done),
             Event::Sessions(list) => self.agent_sessions_listed(list),
             // 对话还在时续上的会话：消息已经在对话里了。
-            Event::History(past) if chat.entries.is_empty() => chat.restore(past),
+            Event::History(past) if chat.entries.is_empty() || chat.flow.restore_history => {
+                chat.flow.restore_history = false;
+                chat.restore(past);
+            }
             Event::History(_) => {}
             Event::Session(id) => {
                 chat.session = Some(id.clone());
@@ -707,6 +818,7 @@ impl App {
                 self.save_agent_session(Some((backend, id)));
             }
             Event::Exited(error) => {
+                chat.flow.failed = chat.flow.opening;
                 // 还没建立会话就退出了（例如要续上的会话已经不在）：忘掉记下的会话，免得每次打开
                 // 面板都续不上。
                 if chat.session.is_none() {
@@ -738,14 +850,27 @@ impl App {
     /// 答复最前面的审批。
     fn answer_agent_approval(&mut self, decision: Decision) {
         let chat = &mut self.agent.chat;
+        if !chat
+            .approvals
+            .front()
+            .is_some_and(|a| a.decisions.contains(&decision))
+        {
+            return;
+        }
         let Some(approval) = chat.approvals.pop_front() else {
             return;
         };
-        if let Some(session) = &chat.chat {
-            session.approve(&approval.id, decision);
+        chat.invalidate_request_hits();
+        if !chat
+            .chat
+            .as_ref()
+            .is_some_and(|s| s.approve(&approval.id, decision))
+        {
+            return;
         }
         let result = match (decision, approval.remember) {
             (Decision::Deny, _) => t!("agent-chat-declined"),
+            (Decision::Cancel, _) => t!("agent-chat-turn-cancelled"),
             (Decision::AllowAndRemember, Remember::Session) => t!("agent-chat-allowed-session"),
             (Decision::AllowAndRemember, _) => t!("agent-chat-allowed-always"),
             (Decision::Allow, _) => t!("agent-chat-allowed"),
@@ -843,6 +968,25 @@ impl App {
 /// 审批要做的事，一句话。
 pub(crate) fn approval_text(what: &ApprovalKind) -> String {
     match what {
+        ApprovalKind::Permissions { permissions, .. } => {
+            use winc_agent::chat::Permission;
+            let details: Vec<String> = permissions
+                .iter()
+                .map(|permission| match permission {
+                    Permission::Network => t!("agent-chat-permission-network").to_owned(),
+                    Permission::Read(path) => {
+                        t!("agent-chat-permission-read", path = path.as_str())
+                    }
+                    Permission::Write(path) => {
+                        t!("agent-chat-permission-write", path = path.as_str())
+                    }
+                })
+                .collect();
+            t!(
+                "agent-chat-ask-permissions",
+                permissions = details.join("\n")
+            )
+        }
         ApprovalKind::Command { command, .. } => {
             t!("agent-chat-ask-command", command = short_command(command))
         }

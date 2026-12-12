@@ -9,10 +9,11 @@
 
 use std::time::Instant;
 
-use winc_agent::chat::{Question, QuestionItem};
+use winc_agent::chat::{Backend, Question, QuestionItem};
+use winc_config::Json;
 use winc_i18n::t;
 
-use super::{ChatState, EntryKind, Tool};
+use super::{ChatHit, ChatState, EntryKind, Tool};
 use crate::app::App;
 
 /// 一组正在回答的问题。
@@ -36,6 +37,36 @@ impl Asking {
 }
 
 impl ChatState {
+    /// 卡片已变，上一帧的点击不能落在后面的另一个请求上。
+    pub(super) fn invalidate_request_hits(&mut self) {
+        self.hits.retain(|(_, hit)| {
+            !matches!(
+                hit,
+                ChatHit::Approve(_)
+                    | ChatHit::Choose(_)
+                    | ChatHit::ConfirmChoice
+                    | ChatHit::SkipQuestion
+            )
+        });
+    }
+
+    pub(super) fn resolve_request(&mut self, id: &Json) {
+        self.approvals.retain(|approval| approval.id != *id);
+        self.questions.retain(|asking| asking.question.id != *id);
+        self.invalidate_request_hits();
+    }
+
+    /// Codex 异步提问没有 RPC 编号，结束本轮后仍可作为下一轮的输入。
+    pub(super) fn clear_turn_requests(&mut self) {
+        if self.backend != Backend::Codex {
+            return;
+        }
+        self.approvals.clear();
+        self.questions
+            .retain(|asking| asking.question.id == Json::Null);
+        self.invalidate_request_hits();
+    }
+
     /// 开始或接着写一段思考：上一段思考还没结束时接在后面，否则另起一个思考块。
     pub(super) fn think(&mut self, text: &str) {
         self.next_revision += 1;
@@ -154,6 +185,7 @@ impl App {
     /// 答了现在这个问题，到下一个；都答完了就交回。
     fn answer_agent_step(&mut self, answer: Vec<String>) {
         let chat = &mut self.agent.chat;
+        chat.invalidate_request_hits();
         let Some(asking) = chat.questions.front_mut() else {
             return;
         };
@@ -177,8 +209,12 @@ impl App {
                 format!("{what}：{}", answer.join("、"))
             })
             .collect();
-        if let Some(session) = &chat.chat {
-            session.answer(&asking.question.id, Some(asking.answers));
+        if !chat
+            .chat
+            .as_ref()
+            .is_some_and(|session| session.answer(&asking.question.id, Some(asking.answers)))
+        {
+            return;
         }
         chat.push(
             EntryKind::Note,
@@ -193,8 +229,14 @@ impl App {
         let Some(asking) = chat.questions.pop_front() else {
             return;
         };
-        if let Some(session) = &chat.chat {
-            session.answer(&asking.question.id, None);
+        chat.invalidate_request_hits();
+        if asking.question.id != Json::Null
+            && !chat
+                .chat
+                .as_ref()
+                .is_some_and(|session| session.answer(&asking.question.id, None))
+        {
+            return;
         }
         chat.push(EntryKind::Note, t!("agent-chat-question-skipped"));
         self.request_redraw();
@@ -203,7 +245,81 @@ impl App {
 
 #[cfg(test)]
 mod tests {
+    use super::super::approval_text;
     use super::*;
+    use winc_agent::chat::{Approval, ApprovalKind, Decision, Permission, Remember};
+
+    fn queued(id: Json) -> Asking {
+        Asking {
+            question: Question {
+                id,
+                items: Vec::new(),
+            },
+            step: 0,
+            answers: Vec::new(),
+            picked: Vec::new(),
+        }
+    }
+
+    fn approval(id: Json) -> Approval {
+        Approval {
+            id,
+            what: ApprovalKind::Permissions {
+                permissions: vec![
+                    Permission::Read("C:/source".into()),
+                    Permission::Write("C:/output".into()),
+                    Permission::Network,
+                ],
+                reason: None,
+            },
+            remember: Remember::No,
+            decisions: vec![Decision::Allow, Decision::Deny],
+        }
+    }
+
+    #[test]
+    fn resolving_a_request_does_not_retarget_old_buttons_to_the_next_card() {
+        let mut chat = ChatState::default();
+        chat.questions.push_back(queued(Json::String("1".into())));
+        chat.questions.push_back(queued(Json::Null));
+        chat.approvals.push_back(approval(Json::Number(1.0)));
+        chat.approvals.push_back(approval(Json::Number(2.0)));
+        chat.hits
+            .push((chat.area, ChatHit::Approve(Decision::Allow)));
+        chat.hits.push((chat.area, ChatHit::Send));
+        chat.resolve_request(&Json::Number(1.0));
+        assert_eq!(chat.approvals.len(), 1);
+        assert_eq!(chat.approvals[0].id, Json::Number(2.0));
+        assert_eq!(chat.questions.len(), 2);
+        assert_eq!(chat.hits, [(chat.area, ChatHit::Send)]);
+        chat.hits.push((chat.area, ChatHit::Choose(0)));
+        chat.resolve_request(&Json::String("1".into()));
+        assert_eq!(chat.questions.len(), 1);
+        assert_eq!(chat.questions[0].question.id, Json::Null);
+        assert_eq!(chat.hits, [(chat.area, ChatHit::Send)]);
+    }
+
+    #[test]
+    fn only_async_codex_questions_outlive_the_turn() {
+        let mut chat = ChatState {
+            backend: Backend::Codex,
+            ..ChatState::default()
+        };
+        chat.approvals.push_back(approval(Json::Number(1.0)));
+        chat.questions.push_back(queued(Json::Number(2.0)));
+        chat.questions.push_back(queued(Json::Null));
+        chat.clear_turn_requests();
+        assert!(chat.approvals.is_empty());
+        assert_eq!(chat.questions.len(), 1);
+        assert_eq!(chat.questions[0].question.id, Json::Null);
+    }
+
+    #[test]
+    fn permissions_include_every_path_and_network_access() {
+        let text = approval_text(&approval(Json::Number(1.0)).what);
+        assert!(text.contains("C:/source") && text.contains("C:/output"));
+        assert!(text.contains(t!("agent-chat-permission-network")));
+    }
 
     #[test]
     fn thinking_fills_one_block_until_it_ends() {

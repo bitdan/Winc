@@ -97,7 +97,11 @@ impl ChatState {
                     run.title = title;
                 }
             }
-            None => self.agents.push(AgentRun { id, title, done }),
+            None => self.agents.push(AgentRun {
+                title: if title.is_empty() { id.clone() } else { title },
+                id,
+                done,
+            }),
         }
     }
 
@@ -106,6 +110,7 @@ impl ChatState {
         for item in past {
             match item {
                 Past::User(text) => self.push(EntryKind::User, text),
+                Past::Proposal { text, actionable } => self.restore_proposal(text, actionable),
                 Past::Assistant(text) => {
                     self.push(EntryKind::Agent, text);
                     self.push(EntryKind::Note, String::new());
@@ -154,6 +159,11 @@ impl App {
 
     /// 打开历史会话菜单时：请 Agent 列出会话（还没有会话时先启动，只握手）。
     pub(super) fn list_agent_sessions(&mut self) {
+        // 只显示缓存，不能为了打开菜单覆盖等待重试的会话。
+        if self.agent.chat.flow.failed {
+            self.agent.chat.sessions.get_or_insert_with(Vec::new);
+            return;
+        }
         if self.agent.chat.chat.is_none() && !self.start_agent_chat(None) {
             return;
         }
@@ -186,6 +196,16 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unnamed_codex_agent_uses_its_id_until_it_gets_a_title() {
+        let mut chat = ChatState::default();
+        chat.agent_run("worker".into(), String::new(), None);
+        assert_eq!(chat.agents[0].title, "worker");
+        chat.agent_run("worker".into(), "build".into(), None);
+        chat.agent_run("worker".into(), String::new(), Some(true));
+        assert_eq!(chat.agents[0].title, "build");
+    }
 
     #[test]
     fn sub_agents_update_in_place_and_the_strip_shows_what_has_content() {

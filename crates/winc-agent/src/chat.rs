@@ -126,6 +126,8 @@ pub struct FileChange {
     /// 改之前的内容：新建的文件为空；Agent 没说时为 `None`（可以用 [`unpatch`] 从现在的内容
     /// 倒推）。
     pub original: Option<String>,
+    /// Agent 提供的写入全文。用它验证新建或整文件写入，不能从显示用的差异猜测。
+    pub written: Option<String>,
 }
 
 /// 等待本端答复的审批。
@@ -137,6 +139,8 @@ pub struct Approval {
     pub what: ApprovalKind,
     /// 能不能「记住」这次的允许，记多久。
     pub remember: Remember,
+    /// 仅列出服务端允许且界面支持的答复，依次显示。
+    pub decisions: Vec<Decision>,
 }
 
 /// 允许时能记住多久。
@@ -161,11 +165,31 @@ pub enum Decision {
     AllowAndRemember,
     /// 拒绝。
     Deny,
+    /// 取消整轮，区别于仅拒绝这一个操作。
+    Cancel,
+}
+
+/// 审批卡片必须完整展示的额外权限。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Permission {
+    /// 访问网络。
+    Network,
+    /// 读取路径。
+    Read(String),
+    /// 写入路径。
+    Write(String),
 }
 
 /// 审批的内容。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ApprovalKind {
+    /// 仅在本轮授予所列权限。
+    Permissions {
+        /// 请求的全部权限。
+        permissions: Vec<Permission>,
+        /// 请求原因。
+        reason: Option<String>,
+    },
     /// 运行命令。
     Command {
         /// 命令行；服务端没给时为空。
@@ -225,6 +249,33 @@ pub struct QuestionOption {
     pub description: String,
 }
 
+/// 能按条目编号跟踪进度的工具。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ToolAction {
+    /// 执行的命令行。
+    Command(String),
+    /// 调用 MCP 服务器提供的工具。
+    Mcp {
+        /// 服务器名。
+        server: String,
+        /// 工具名。
+        tool: String,
+    },
+    /// 搜索词或打开的网址。
+    WebSearch(String),
+}
+
+/// 工具完成时的结果。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolOutcome {
+    /// 命令退出码，其他工具为 `None`。
+    pub exit: Option<i64>,
+    /// 结束状态，例如 `completed`、`failed`、`declined`。
+    pub status: String,
+    /// 最终输出，可能为空或截短。
+    pub output: String,
+}
+
 /// 对话的进展。
 #[derive(Debug, Clone, PartialEq)]
 pub enum Event {
@@ -243,6 +294,24 @@ pub enum Event {
     Effort(String),
     /// 开始回答。
     TurnStarted,
+    /// 进程仍在但会话建立失败。调用方应释放这个连接，再重试或新建。
+    OpenFailed(String),
+    /// 服务端明确拒绝了这条输入，交给界面保存，避免自动重发。
+    InputRejected {
+        /// 送出的完整输入，含附件。
+        input: Vec<Input>,
+        /// 拒绝原因。
+        error: String,
+    },
+    /// 规划模式生成的正文。最终稿替换同一条目的流式草稿。
+    Proposal {
+        /// 条目编号。
+        id: String,
+        /// 增量或最终稿全文。
+        text: String,
+        /// 是否为最终稿。
+        done: bool,
+    },
     /// 回答的一段文字。
     Text(String),
     /// 思考过程的一段文字；开始思考时先来一个空的（Agent 不给思考的内容时只有这一个）。
@@ -251,13 +320,31 @@ pub enum Event {
     ThinkingDone,
     /// Agent 问用户问题，见 [`Question`]。
     Question(Question),
+    /// 普通聊天框不适合保密输入，已跳过整组问题。
+    SecretSkipped,
+    /// 无法确认全部权限或没有可用的答复，未授予权限。
+    ApprovalUnsupported,
+    /// 请求已由服务端结束，移除对应的审批或问题。
+    Resolved(Json),
     /// 一条回答说完了。
     MessageDone,
-    /// 开始运行命令。
-    Command(String),
-    /// 命令结束：命令、退出码（没有时为 `None`）和状态（`completed`、`failed`、`declined`）。
-    ///
-    /// 带着命令：几条命令同时跑时，结束的先后和开始的不一样。
+    /// 一项工具开始或结束。结束时也带上工具信息，便于补上没收到开始通知的项。
+    ToolActivity {
+        /// 条目编号，同名命令也各有一个。
+        id: String,
+        /// 运行的工具。
+        action: ToolAction,
+        /// 运行中为 `None`。
+        outcome: Option<ToolOutcome>,
+    },
+    /// 正在运行的命令发来的又一段输出。
+    CommandDelta {
+        /// 命令条目编号。
+        id: String,
+        /// 这一段输出。
+        delta: String,
+    },
+    /// 只在结束时报告的命令（Claude）。
     CommandDone {
         /// 命令行。
         command: String,
@@ -360,6 +447,13 @@ pub enum Past {
     User(String),
     /// Agent 的回答。
     Assistant(String),
+    /// 规划模式的最终稿。只有最后一个成功轮次的计划能继续操作。
+    Proposal {
+        /// 正文。
+        text: String,
+        /// 可继续修改或执行。
+        actionable: bool,
+    },
     /// 用过的工具或运行过的命令：一句说明。
     Step(String),
 }
@@ -374,6 +468,10 @@ pub(crate) trait Protocol: Send {
     }
     /// 提问。
     fn ask(&mut self, input: Vec<Input>) -> Vec<String>;
+    /// 明确追加到当前轮。没有可追加的轮次时不发出。
+    fn steer(&mut self, _input: &[Input]) -> Option<String> {
+        None
+    }
     /// 打断正在进行的一轮。
     fn interrupt(&mut self) -> Vec<String>;
     /// 答复审批 `id`。
@@ -551,22 +649,40 @@ impl Chat {
         self.shared.send(send);
     }
 
+    /// 追加到当前轮。返回 false 表示轮次已结束或还未开始，应保留草稿。
+    pub fn steer(&self, input: &[Input]) -> bool {
+        let Some(line) = self.shared.protocol().steer(input) else {
+            return false;
+        };
+        self.shared.send(vec![line]);
+        true
+    }
+
     /// 打断正在进行的一轮。
     pub fn interrupt(&self) {
         let send = self.shared.protocol().interrupt();
         self.shared.send(send);
     }
 
-    /// 答复审批 `id`：允许、允许并记住或拒绝。
-    pub fn approve(&self, id: &Json, decision: Decision) {
+    /// 答复审批。请求已结束或选项不可用时返回 `false`。
+    pub fn approve(&self, id: &Json, decision: Decision) -> bool {
         let send = self.shared.protocol().approve(id, decision);
+        if send.is_empty() {
+            return false;
+        }
         self.shared.send(send);
+        true
     }
 
     /// 答复 Agent 的问题 `id`：按问题的顺序，每个问题选的答案（或自己写的）；`None` 是不回答。
-    pub fn answer(&self, id: &Json, answers: Option<Vec<Vec<String>>>) {
+    /// 返回是否发出了答复。
+    pub fn answer(&self, id: &Json, answers: Option<Vec<Vec<String>>>) -> bool {
         let send = self.shared.protocol().answer(id, answers);
+        if send.is_empty() {
+            return false;
+        }
         self.shared.send(send);
+        true
     }
 
     /// 改设置，见 [`Settings`]。
@@ -638,7 +754,7 @@ fn program_command(program: &str, args: &[&str]) -> Command {
 }
 
 /// 工具输出最多留这么多字符。
-pub(crate) const OUTPUT_LIMIT: usize = 20_000;
+pub const OUTPUT_LIMIT: usize = 20_000;
 
 /// 截到 [`OUTPUT_LIMIT`] 个字符。
 pub(crate) fn clip_output(text: &str) -> String {
@@ -651,58 +767,182 @@ pub(crate) fn clip_output(text: &str) -> String {
 /// 从改过以后的内容 `current` 和统一格式的差异 `diff` 倒推出改之前的内容；差异对不上时为
 /// `None`。没有 `@@` 段头的差异也对不上。
 pub fn unpatch(current: &str, diff: &str) -> Option<String> {
-    let mut lines: Vec<&str> = current.split('\n').collect();
-    // 各段：改后从第几行起（从 0 起）、改后的行、改前的行。
-    let mut hunks: Vec<(usize, Vec<&str>, Vec<&str>)> = Vec::new();
+    let crlf = current.contains("\r\n");
+    if crlf
+        && current
+            .split_inclusive('\n')
+            .any(|s| s.ends_with('\n') && !s.ends_with("\r\n"))
+    {
+        // 不能可靠还原混合换行的文件。
+        return None;
+    }
+    let mut lines: Vec<&str> = current.lines().collect();
+    struct Hunk<'a> {
+        old_start: usize,
+        start: usize,
+        counts: (usize, usize),
+        old: Vec<&'a str>,
+        new: Vec<&'a str>,
+    }
+    fn range(s: &str) -> Option<(usize, usize)> {
+        let (line, count) = s.split_once(',').unwrap_or((s, "1"));
+        let line = line.parse::<usize>().ok()?;
+        let count = count.parse().ok()?;
+        // 空区间的行号表示插入点前一行，其余区间从 1 开始。
+        Some((
+            if count == 0 {
+                line
+            } else {
+                line.checked_sub(1)?
+            },
+            count,
+        ))
+    }
+    let mut hunks: Vec<Hunk<'_>> = Vec::new();
+    let (mut old_eof, mut new_eof) = (None, None);
+    let mut previous = None;
     for line in diff.lines() {
         if let Some(head) = line.strip_prefix("@@ ") {
-            let new = head.split_whitespace().find(|p| p.starts_with('+'))?;
-            let start: usize = new[1..].split(',').next()?.parse().ok()?;
-            hunks.push((start.saturating_sub(1), Vec::new(), Vec::new()));
+            let mut parts = head.split_whitespace();
+            let (old_start, old) = range(parts.next()?.strip_prefix('-')?)?;
+            let (start, new) = range(parts.next()?.strip_prefix('+')?)?;
+            if parts.next()? != "@@" {
+                return None;
+            }
+            // 各段之间未改动的行数必须一致。
+            let (old_end, end) = match hunks.last() {
+                Some(h) => (
+                    h.old_start.checked_add(h.old.len())?,
+                    h.start.checked_add(h.new.len())?,
+                ),
+                None => (0, 0),
+            };
+            if old_start.checked_sub(old_end)? != start.checked_sub(end)? {
+                return None;
+            }
+            hunks.push(Hunk {
+                old_start,
+                start,
+                counts: (old, new),
+                old: Vec::new(),
+                new: Vec::new(),
+            });
+            previous = None;
             continue;
         }
-        if line.starts_with("+++") || line.starts_with("---") || line.starts_with('\\') {
-            continue;
-        }
-        let Some((_, new, old)) = hunks.last_mut() else {
+        // 只有第一段之前才有文件头，段内的 --- 和 +++ 也是源文件内容。
+        let Some(Hunk {
+            old,
+            new,
+            old_start,
+            start,
+            ..
+        }) = hunks.last_mut()
+        else {
             continue;
         };
-        match line.as_bytes().first() {
-            Some(b'+') => new.push(&line[1..]),
-            Some(b'-') => old.push(&line[1..]),
-            Some(b' ') => {
+        if line == "\\ No newline at end of file" {
+            let side = previous.take()?;
+            if side != b'+' {
+                old_eof = Some(old_start.checked_add(old.len())?);
+            }
+            if side != b'-' {
+                new_eof = Some(start.checked_add(new.len())?);
+            }
+            continue;
+        }
+        let side = *line.as_bytes().first()?;
+        previous = Some(side);
+        match side {
+            b'+' => new.push(&line[1..]),
+            b'-' => old.push(&line[1..]),
+            b' ' => {
                 new.push(&line[1..]);
                 old.push(&line[1..]);
-            }
-            None => {
-                new.push("");
-                old.push("");
             }
             _ => return None,
         }
     }
-    if hunks.is_empty() {
+    if hunks.is_empty() || new_eof.is_some_and(|n| n != lines.len() || current.ends_with('\n')) {
         return None;
     }
     // 从后往前换回去，前面的行号不受影响。
-    for (start, new, old) in hunks.into_iter().rev() {
-        let end = start + new.len();
-        let same = lines.get(start..end).is_some_and(|got| {
-            got.iter()
-                .zip(&new)
-                .all(|(a, b)| a.trim_end_matches('\r') == b.trim_end_matches('\r'))
-        });
-        if !same {
+    for Hunk {
+        start,
+        counts,
+        old,
+        new,
+        ..
+    } in hunks.into_iter().rev()
+    {
+        let end = start.checked_add(new.len())?;
+        if counts != (old.len(), new.len()) || lines.get(start..end)? != new {
             return None;
         }
         lines.splice(start..end, old);
     }
-    Some(lines.join("\n"))
+    if old_eof.is_some_and(|n| n != lines.len()) {
+        return None;
+    }
+    let eol = if crlf { "\r\n" } else { "\n" };
+    let mut original = lines.join(eol);
+    if !lines.is_empty()
+        && old_eof.is_none()
+        && (current.is_empty() || current.ends_with('\n') || new_eof.is_some())
+    {
+        original.push_str(eol);
+    }
+    Some(original)
 }
 
 #[cfg(test)]
 mod tests {
     use super::unpatch;
+
+    #[test]
+    fn unpatch_checks_hunk_sizes_and_treats_header_like_code_as_content() {
+        assert_eq!(
+            unpatch("new", "@@ -1 +1 @@\n---comment\n+new").as_deref(),
+            Some("--comment")
+        );
+        assert_eq!(
+            unpatch("++i", "@@ -1 +1 @@\n-i\n+++i").as_deref(),
+            Some("i")
+        );
+        assert!(unpatch("changed", "@@ -1,2 +1 @@\n+changed").is_none());
+        assert_eq!(
+            unpatch("a\nb\n", "@@ -2 +1,0 @@\n-gone").as_deref(),
+            Some("a\ngone\nb\n")
+        );
+    }
+
+    #[test]
+    fn unpatch_keeps_crlf_and_respects_missing_final_newlines() {
+        assert_eq!(
+            unpatch("x\r\nnew\r\n", "@@ -2 +2 @@\n-old\n+new\n").as_deref(),
+            Some("x\r\nold\r\n")
+        );
+        assert_eq!(
+            unpatch("", "@@ -1 +0,0 @@\n-last\n\\ No newline at end of file\n").as_deref(),
+            Some("last")
+        );
+        assert_eq!(
+            unpatch(
+                "new",
+                "@@ -1 +1 @@\n-old\n+new\n\\ No newline at end of file\n"
+            )
+            .as_deref(),
+            Some("old\n")
+        );
+        assert_eq!(
+            unpatch(
+                "new\n",
+                "@@ -1 +1 @@\n-old\n\\ No newline at end of file\n+new\n"
+            )
+            .as_deref(),
+            Some("old")
+        );
+    }
 
     #[test]
     fn unpatch_reverses_hunks() {

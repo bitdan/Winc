@@ -10,7 +10,8 @@
 //! - 服务端通知：`item/started`、`item/completed`、`item/agentMessage/delta`、
 //!   `turn/started`、`turn/completed`、`error`；
 //! - 服务端请求（要本端答复）：`item/commandExecution/requestApproval`、
-//!   `item/fileChange/requestApproval`，以及问用户问题的 `item/tool/requestUserInput`（实验性）。
+//!   `item/fileChange/requestApproval`、`item/permissions/requestApproval` 和
+//!   `item/tool/requestUserInput`。服务端用 `serverRequest/resolved` 收回请求。
 //!   其余服务端请求一律答复「不支持」，免得对方一直等。
 //!
 //! 思考：`reasoning` 项开始、结束，`item/reasoning/summaryTextDelta`（每轮都请求 `summary: auto`）
@@ -32,20 +33,54 @@ use std::path::Path;
 
 use winc_config::Json;
 
+mod activity;
+mod approvals;
+
+#[cfg(test)]
+use crate::chat::ApprovalKind;
 use crate::chat::{
-    Approval, ApprovalKind, Decision, Event, FileChange, Handled, Input, ModelInfo, Past, PlanStep,
-    Protocol, Question, QuestionItem, QuestionOption, Remember, SessionInfo, Settings, StepStatus,
+    Decision, Event, FileChange, Handled, Input, ModelInfo, Past, PlanStep, Protocol, Question,
+    QuestionItem, QuestionOption, SessionInfo, Settings, StepStatus,
 };
 
 /// 本端发出、还在等答复的请求。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug)]
 enum Pending {
     Initialize,
     ThreadStart,
-    TurnStart,
+    TurnStart(Vec<Input>),
+    Steer(Vec<Input>),
     Models,
     Sessions,
     Other,
+}
+
+/// 配置可能使用具名权限集，旧式 sandbox 不能完整表达自定义的目录规则。
+#[derive(Debug, Clone)]
+struct ConfigPolicy {
+    approval: Json,
+    access: (&'static str, Json),
+}
+
+impl ConfigPolicy {
+    fn from_thread(result: &Json) -> Option<Self> {
+        let approval = result
+            .get("approvalPolicy")
+            .filter(|a| **a != Json::Null)?
+            .clone();
+        let profile = result
+            .get("activePermissionProfile")
+            .and_then(|p| p.get("id"))
+            .and_then(Json::as_str)
+            .filter(|id| !id.is_empty());
+        let access = if let Some(id) = profile {
+            ("permissions", Json::String(id.into()))
+        } else {
+            let sandbox = result.get("sandbox").filter(|s| s.get("type").is_some())?;
+            ("sandboxPolicy", sandbox.clone())
+        };
+        Some(Self { approval, access })
+    }
 }
 
 /// Codex 的协议状态。
@@ -55,6 +90,11 @@ pub(crate) struct Session {
     pending: HashMap<u64, Pending>,
     thread: Option<String>,
     turn: Option<String>,
+    /// 请求已经发出，但还没有轮次编号。停止操作等编号到达后补发。
+    interrupt_on_start: bool,
+    /// 启动时的实际审批策略、沙箱。turn/start 设置会延续到后续轮次。
+    baseline: Option<ConfigPolicy>,
+    overridden: bool,
     /// 会话建立前的提问，建立后依次发出。
     queued: Vec<Vec<Input>>,
     /// 选了的设置，每轮带上。
@@ -63,6 +103,8 @@ pub(crate) struct Session {
     changes: HashMap<String, Vec<FileChange>>,
     /// 等待答复的问题：请求编号（紧凑的 JSON）→ 各问题的编号。
     questions: HashMap<String, Vec<String>>,
+    /// 等待审批的请求及允许的答复，按原始 JSON 编号区分数字和字符串。
+    approvals: HashMap<String, approvals::PendingApproval>,
     /// 最近一次回答里带的问题的标题（答复时写进用户的话）。
     asked_async: Vec<String>,
     /// 会话用的模型（`thread/start` 的回复）：协作模式要带上模型名。
@@ -148,6 +190,18 @@ impl Session {
         if let Some((approval, sandbox)) = settings.mode.as_deref().and_then(policy) {
             params.push(("approvalPolicy", Json::String(approval.into())));
             params.push(("sandboxPolicy", sandbox));
+            self.overridden = true;
+        } else if self.overridden {
+            // 旧服务端没给初始值时，至少撤掉先前可能授予的全访问权限。
+            let baseline = self.baseline.clone().unwrap_or_else(|| {
+                let (approval, sandbox) = policy("read-only").expect("read-only policy");
+                ConfigPolicy {
+                    approval: Json::String(approval.into()),
+                    access: ("sandboxPolicy", sandbox),
+                }
+            });
+            params.push(("approvalPolicy", baseline.approval));
+            params.push(baseline.access);
         }
         // 协作模式：「规划」用 Codex 的 Plan 模式（能向用户提问），其余用默认模式，
         // 这样从规划切回来也会生效。它优先于 `model`、`effort`，所以同样带上。
@@ -170,12 +224,19 @@ impl Session {
             ]);
             params.push(("collaborationMode", mode));
         }
-        vec![self.request("turn/start", Json::object(params), Pending::TurnStart)]
+        vec![self.request(
+            "turn/start",
+            Json::object(params),
+            Pending::TurnStart(input),
+        )]
     }
 
     /// 打断正在进行的一轮；没有时什么也不发。
     pub(crate) fn interrupt(&mut self) -> Vec<String> {
+        self.clear_turn_requests();
         let (Some(thread), Some(turn)) = (self.thread.clone(), self.turn.clone()) else {
+            self.interrupt_on_start = self.starting();
+            self.queued.clear();
             return Vec::new();
         };
         let params = Json::object([
@@ -187,7 +248,20 @@ impl Session {
 
     /// 是否正在回答。
     pub(crate) fn busy(&self) -> bool {
-        self.turn.is_some()
+        self.turn.is_some() || self.starting() || !self.queued.is_empty()
+    }
+
+    fn starting(&self) -> bool {
+        self.pending
+            .values()
+            .any(|p| matches!(p, Pending::TurnStart(_)))
+    }
+
+    fn started(&mut self, turn: &str, out: &mut Handled) {
+        self.turn = Some(turn.to_owned());
+        if std::mem::take(&mut self.interrupt_on_start) {
+            out.send.extend(self.interrupt());
+        }
     }
 
     /// 处理服务端的一行。
@@ -214,7 +288,18 @@ impl Session {
         };
         if let Some(error) = message.get("error") {
             let text = error.get("message").and_then(Json::as_str).unwrap_or("?");
-            out.events.push(Event::Error(text.to_owned()));
+            let event = match kind {
+                Pending::Initialize | Pending::ThreadStart => Event::OpenFailed(text.to_owned()),
+                Pending::TurnStart(input) | Pending::Steer(input) => {
+                    self.interrupt_on_start = false;
+                    Event::InputRejected {
+                        input,
+                        error: text.to_owned(),
+                    }
+                }
+                _ => Event::Error(text.to_owned()),
+            };
+            out.events.push(event);
             return;
         }
         let result = message.get("result").unwrap_or(&Json::Null);
@@ -230,7 +315,16 @@ impl Session {
             }
             Pending::ThreadStart => {
                 let thread = result.get("thread").and_then(|t| t.get("id"));
-                self.thread = thread.and_then(Json::as_str).map(str::to_owned);
+                self.thread = thread
+                    .and_then(Json::as_str)
+                    .filter(|id| !id.is_empty())
+                    .map(str::to_owned);
+                if self.thread.is_none() {
+                    out.events
+                        .push(Event::OpenFailed("Missing thread.id".into()));
+                    return;
+                }
+                self.baseline = ConfigPolicy::from_thread(result);
                 let model = result.get("model").and_then(Json::as_str).unwrap_or("");
                 self.model = Some(model.to_owned()).filter(|m| !m.is_empty());
                 out.events.push(Event::Ready {
@@ -254,10 +348,16 @@ impl Session {
                     out.send.extend(self.ask(input));
                 }
             }
-            Pending::TurnStart => {
+            Pending::TurnStart(input) => {
                 let turn = result.get("turn").and_then(|t| t.get("id"));
                 if let Some(turn) = turn.and_then(Json::as_str) {
-                    self.turn = Some(turn.to_owned());
+                    self.started(turn, out);
+                } else if self.turn.is_none() {
+                    self.interrupt_on_start = false;
+                    out.events.push(Event::InputRejected {
+                        input,
+                        error: "Missing turn.id".into(),
+                    });
                 }
             }
             Pending::Sessions => {
@@ -286,13 +386,33 @@ impl Session {
                     .collect();
                 out.events.push(Event::Sessions(list));
             }
-            Pending::Initialize | Pending::Other => {}
+            Pending::Initialize | Pending::Steer(_) | Pending::Other => {}
         }
     }
 
     fn notification(&mut self, method: &str, params: &Json, out: &mut Handled) {
+        // 请求编号在连接内唯一，子代理发起的审批也会在这里收回。
+        if method == "serverRequest/resolved" {
+            self.resolve_request(params, out);
+            return;
+        }
         let text = |key: &str| params.get(key).and_then(Json::as_str);
+        if let (Some(active), Some(id)) = (self.thread.as_deref(), text("threadId"))
+            && id != active
+        {
+            return;
+        }
         match method {
+            "item/plan/delta" => {
+                if let (Some(id), Some(delta)) = (text("itemId"), text("delta")) {
+                    out.events.push(Event::Proposal {
+                        id: id.into(),
+                        text: delta.into(),
+                        done: false,
+                    });
+                }
+            }
+            "item/commandExecution/outputDelta" => activity::command_delta(params, out),
             "item/agentMessage/delta" => {
                 if let Some(delta) = text("delta") {
                     out.events.push(Event::Text(delta.to_owned()));
@@ -311,10 +431,28 @@ impl Session {
             }
             "turn/started" => {
                 let turn = params.get("turn").and_then(|t| t.get("id"));
-                self.turn = turn.and_then(Json::as_str).map(str::to_owned);
+                if let Some(id) = turn.and_then(Json::as_str) {
+                    self.started(id, out);
+                }
                 out.events.push(Event::TurnStarted);
             }
             "turn/completed" => {
+                if let (Some(active), Some(id)) = (
+                    self.turn.as_deref(),
+                    params
+                        .get("turn")
+                        .and_then(|t| t.get("id"))
+                        .and_then(Json::as_str),
+                ) && active != id
+                {
+                    return;
+                }
+                // 有的版本先通知后答复，迟到的 turn/start 答复不能复活已结束的轮次。
+                self.pending
+                    .retain(|_, p| !matches!(p, Pending::TurnStart(_)));
+                self.interrupt_on_start = false;
+                self.changes.clear();
+                self.clear_turn_requests();
                 self.turn = None;
                 let turn = params.get("turn").unwrap_or(&Json::Null);
                 let status = turn.get("status").and_then(Json::as_str).unwrap_or("");
@@ -371,6 +509,11 @@ impl Session {
         let field = |key: &str| item.get(key).and_then(Json::as_str).unwrap_or("");
         let id = field("id").to_owned();
         match (field("type"), done) {
+            ("plan", true) => out.events.push(Event::Proposal {
+                id,
+                text: field("text").to_owned(),
+                done: true,
+            }),
             ("agentMessage", true) => {
                 out.events.push(Event::MessageDone);
                 if let Some(question) = async_question(item) {
@@ -380,16 +523,11 @@ impl Session {
             }
             ("reasoning", false) => out.events.push(Event::Thinking(String::new())),
             ("reasoning", true) => out.events.push(Event::ThinkingDone),
-            ("commandExecution", false) => out.events.push(Event::Command(field("command").into())),
-            ("commandExecution", true) => out.events.push(Event::CommandDone {
-                command: field("command").to_owned(),
-                exit: item
-                    .get("exitCode")
-                    .and_then(Json::as_number)
-                    .map(|n| n as i64),
-                status: field("status").to_owned(),
-                output: crate::chat::clip_output(field("aggregatedOutput")),
-            }),
+            ("commandExecution" | "mcpToolCall" | "webSearch", _) => {
+                activity::tool(item, id, done, out);
+            }
+            ("collabAgentToolCall", _) => activity::collab(item, done, out),
+            ("subAgentActivity", _) => activity::sub_agent(item, out),
             ("fileChange", false) => {
                 self.changes.insert(id, file_changes(item));
             }
@@ -401,87 +539,6 @@ impl Session {
             }
             _ => {}
         }
-    }
-
-    fn server_request(&mut self, method: &str, id: &Json, params: &Json, out: &mut Handled) {
-        if method == "item/tool/requestUserInput" {
-            self.ask_user(id, params, out);
-            return;
-        }
-        let reason = params
-            .get("reason")
-            .and_then(Json::as_str)
-            .map(str::to_owned);
-        let what = match method {
-            "item/commandExecution/requestApproval" => ApprovalKind::Command {
-                command: (params.get("command").and_then(Json::as_str))
-                    .unwrap_or_default()
-                    .to_owned(),
-                reason,
-            },
-            "item/fileChange/requestApproval" => {
-                let item = params.get("itemId").and_then(Json::as_str).unwrap_or("");
-                ApprovalKind::Files {
-                    reason,
-                    changes: self.changes.get(item).cloned().unwrap_or_default(),
-                }
-            }
-            _ => {
-                let error = Json::object([
-                    ("code", Json::Number(-32601.0)),
-                    ("message", Json::String(format!("Winc 不支持 {method}"))),
-                ]);
-                let reply = Json::object([("id", id.clone()), ("error", error)]);
-                out.send.push(reply.compact());
-                return;
-            }
-        };
-        out.events.push(Event::Approval(Approval {
-            id: id.clone(),
-            what,
-            remember: Remember::Session,
-        }));
-    }
-}
-
-impl Session {
-    /// `item/tool/requestUserInput`：把问题交给界面；答复是问题编号 → `{ answers: [...] }`。
-    fn ask_user(&mut self, id: &Json, params: &Json, out: &mut Handled) {
-        let questions = params
-            .get("questions")
-            .and_then(Json::as_array)
-            .unwrap_or(&[]);
-        let text = |q: &Json, key: &str| q.get(key).and_then(Json::as_str).unwrap_or("").to_owned();
-        let items: Vec<QuestionItem> = (questions.iter())
-            .map(|q| {
-                let options: Vec<QuestionOption> = (q
-                    .get("options")
-                    .and_then(Json::as_array)
-                    .unwrap_or(&[])
-                    .iter())
-                .map(|o| QuestionOption {
-                    label: text(o, "label"),
-                    description: text(o, "description"),
-                })
-                .collect();
-                QuestionItem {
-                    header: text(q, "header"),
-                    question: text(q, "question"),
-                    // 没有选项时只能自己写。
-                    other: options.is_empty()
-                        || q.get("isOther").and_then(Json::as_bool) == Some(true),
-                    options,
-                    multi: false,
-                    key: text(q, "id"),
-                }
-            })
-            .collect();
-        let keys = items.iter().map(|q| q.key.clone()).collect();
-        self.questions.insert(id.compact(), keys);
-        out.events.push(Event::Question(Question {
-            id: id.clone(),
-            items,
-        }));
     }
 }
 
@@ -539,7 +596,7 @@ const SESSION_LIMIT: usize = 50;
 /// 续上的会话里已有的消息：各轮的提问、回答、命令和改的文件。
 fn history(turns: &[Json]) -> Vec<Past> {
     let mut out = Vec::new();
-    for turn in turns {
+    for (index, turn) in turns.iter().enumerate() {
         for item in turn.get("items").and_then(Json::as_array).unwrap_or(&[]) {
             let text = |key: &str| item.get(key).and_then(Json::as_str).unwrap_or("");
             match text("type") {
@@ -554,6 +611,13 @@ fn history(turns: &[Json]) -> Vec<Past> {
                 }
                 "agentMessage" if !text("text").trim().is_empty() => {
                     out.push(Past::Assistant(text("text").to_owned()));
+                }
+                "plan" if !text("text").trim().is_empty() => {
+                    out.push(Past::Proposal {
+                        text: text("text").to_owned(),
+                        actionable: index + 1 == turns.len()
+                            && turn.get("status").and_then(Json::as_str) == Some("completed"),
+                    });
                 }
                 "commandExecution" => out.push(Past::Step(format!("$ {}", text("command")))),
                 "fileChange" => {
@@ -574,6 +638,7 @@ pub(crate) fn decision(id: &Json, decision: Decision) -> String {
         Decision::Allow => "accept",
         Decision::AllowAndRemember => "acceptForSession",
         Decision::Deny => "decline",
+        Decision::Cancel => "cancel",
     };
     let result = Json::object([("decision", Json::String(decision.into()))]);
     Json::object([("id", id.clone()), ("result", result)]).compact()
@@ -601,11 +666,31 @@ fn file_changes(item: &Json) -> Vec<FileChange> {
             let field = |key: &str| change.get(key).and_then(Json::as_str).unwrap_or("");
             let kind = change.get("kind").and_then(|k| k.get("type"));
             let kind = kind.and_then(Json::as_str).unwrap_or("update").to_owned();
+            // App Server 的新增和删除给的是全文，只有修改给的是统一格式差异。
+            let raw = change.get("diff").and_then(Json::as_str);
+            let content = raw.unwrap_or_default();
+            let diff = match kind.as_str() {
+                "add" | "delete" => {
+                    let prefix = if kind == "add" { '+' } else { '-' };
+                    let mut display = String::new();
+                    for line in content.split_inclusive('\n') {
+                        display.push(prefix);
+                        display.push_str(line);
+                    }
+                    display
+                }
+                _ => content.to_owned(),
+            };
             FileChange {
                 path: field("path").to_owned(),
-                original: (kind == "add").then(String::new),
+                original: match kind.as_str() {
+                    "add" => Some(String::new()),
+                    "delete" => raw.map(str::to_owned),
+                    _ => None,
+                },
+                written: raw.filter(|_| kind == "add").map(str::to_owned),
                 kind,
-                diff: field("diff").to_owned(),
+                diff,
             }
         })
         .collect()
@@ -677,12 +762,21 @@ impl Protocol for Session {
         Session::ask(self, input)
     }
 
+    fn steer(&mut self, input: &[Input]) -> Option<String> {
+        let params = Json::object([
+            ("threadId", Json::String(self.thread.clone()?)),
+            ("input", Json::Array(input.iter().map(user_input).collect())),
+            ("expectedTurnId", Json::String(self.turn.clone()?)),
+        ]);
+        Some(self.request("turn/steer", params, Pending::Steer(input.to_vec())))
+    }
+
     fn interrupt(&mut self) -> Vec<String> {
         Session::interrupt(self)
     }
 
     fn approve(&mut self, id: &Json, decision: Decision) -> Vec<String> {
-        vec![self::decision(id, decision)]
+        self.reply_to_approval(id, decision)
     }
 
     fn answer(&mut self, id: &Json, answers: Option<Vec<Vec<String>>>) -> Vec<String> {
@@ -692,19 +786,15 @@ impl Protocol for Session {
                 return Vec::new();
             };
             let text = async_answer(&self.asked_async, &answers);
-            return match (self.thread.clone(), self.turn.clone()) {
-                (Some(thread), Some(turn)) => {
-                    let params = Json::object([
-                        ("threadId", Json::String(thread)),
-                        ("input", Json::Array(vec![user_input(&Input::Text(text))])),
-                        ("expectedTurnId", Json::String(turn)),
-                    ]);
-                    vec![self.request("turn/steer", params, Pending::Other)]
-                }
-                _ => self.ask(vec![Input::Text(text)]),
+            let input = vec![Input::Text(text)];
+            return match self.steer(&input) {
+                Some(line) => vec![line],
+                None => self.ask(input),
             };
         }
-        let keys = self.questions.remove(&id.compact()).unwrap_or_default();
+        let Some(keys) = self.questions.remove(&id.compact()) else {
+            return Vec::new();
+        };
         let given = (keys.into_iter().zip(answers.unwrap_or_default()))
             .map(|(key, picked)| {
                 let picked = Json::Array(picked.into_iter().map(Json::String).collect());

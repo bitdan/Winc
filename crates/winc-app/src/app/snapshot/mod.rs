@@ -126,7 +126,7 @@ fn app_with(path: &Path, dark: bool) -> App {
 }
 
 /// 创建刚启动时的离屏界面：没有打开的目录，没有标签，没有历史记录。
-fn blank_app(dark: bool) -> App {
+pub(super) fn blank_app(dark: bool) -> App {
     let mut cold = None;
     let mut app = App::for_test_with(Editor::default(), Config::default(), |set| {
         let renderer = Renderer::offscreen_with(SIZE.0, SIZE.1, SCALE, Color::hex(0), set)
@@ -444,7 +444,7 @@ fn shoot(app: &mut App, name: &str) {
 ///
 /// 供平时运行的测试顺带留图。整窗截图未压缩，调试构建下写一张约需 1 秒（本机实测），没有要求
 /// 时只绘制。
-fn shoot_if_asked(app: &mut App, name: &str) {
+pub(super) fn shoot_if_asked(app: &mut App, name: &str) {
     if std::env::var_os("WINC_SNAPSHOT_DIR").is_some() {
         shoot(app, name);
     } else {

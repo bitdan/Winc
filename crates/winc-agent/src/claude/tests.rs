@@ -95,6 +95,7 @@ fn permission_requests_round_trip() {
                 path: "a.rs".into(),
                 kind: "update".into(),
                 diff: "-x\n+y".into(),
+                written: None,
                 original: None
             }]
         }
@@ -157,6 +158,23 @@ fn interrupts_and_unknown_control_requests() {
 }
 
 #[test]
+fn writing_to_an_existing_empty_file_is_an_update() {
+    let mut change = FileChange {
+        path: "empty".into(),
+        kind: "add".into(),
+        written: None,
+        original: None,
+        diff: String::new(),
+    };
+    apply_result(
+        &mut change,
+        &Json::parse(r#"{"type":"update","originalFile":""}"#).unwrap(),
+    );
+    assert_eq!(change.kind, "update");
+    assert_eq!(change.original.as_deref(), Some(""));
+}
+
+#[test]
 fn edits_carry_the_original_file_and_the_real_patch() {
     let mut s = session();
     s.ask(vec![Input::Text("edit".into())]);
@@ -170,6 +188,7 @@ fn edits_carry_the_original_file_and_the_real_patch() {
             path: "F:\\w\\a.txt".into(),
             kind: "update".into(),
             diff: "@@ -1,2 +1,2 @@\n alpha\n-beta\n+gamma".into(),
+            written: None,
             original: Some("alpha\nbeta\n".into())
         }])]
     );
@@ -181,6 +200,7 @@ fn edits_carry_the_original_file_and_the_real_patch() {
         panic!("{created:?}");
     };
     assert_eq!(changes[0].kind, "add");
+    assert_eq!(changes[0].written.as_deref(), Some("hi"));
     assert_eq!(changes[0].original.as_deref(), Some(""));
 }
 

@@ -212,7 +212,7 @@ impl Protocol for Session {
         let (input, suggestions) = (id.as_str())
             .and_then(|id| self.asked.remove(id))
             .unwrap_or_else(|| (Json::object::<&str>([]), Json::Null));
-        let reply = if decision == Decision::Deny {
+        let reply = if matches!(decision, Decision::Deny | Decision::Cancel) {
             Json::object([
                 ("behavior", Json::String("deny".into())),
                 ("message", Json::String("用户在 Winc 里拒绝了".into())),
@@ -461,8 +461,17 @@ impl Session {
         if let Some(key) = id.as_str() {
             self.asked.insert(key.to_owned(), (input, suggestions));
         }
-        out.events
-            .push(Event::Approval(Approval { id, what, remember }));
+        let mut decisions = vec![Decision::Allow];
+        if remember == Remember::Always {
+            decisions.push(Decision::AllowAndRemember);
+        }
+        decisions.push(Decision::Deny);
+        out.events.push(Event::Approval(Approval {
+            id,
+            what,
+            remember,
+            decisions,
+        }));
     }
 }
 
@@ -716,11 +725,17 @@ fn tool_done(name: &str, input: &Json, done: Done<'_>) -> Event {
 
 /// 用改文件工具的结构化结果补全改动：改之前的内容（新建时为空）、实际的差异和路径。
 fn apply_result(change: &mut FileChange, result: &Json) {
+    if let Some(content) = result.get("content").and_then(Json::as_str) {
+        change.written = Some(content.to_owned());
+    }
     if let Some(path) = result.get("filePath").and_then(Json::as_str) {
         change.path = path.to_owned();
     }
     match result.get("originalFile") {
-        Some(Json::String(text)) => change.original = Some(text.clone()),
+        Some(Json::String(text)) => {
+            change.original = Some(text.clone());
+            change.kind = "update".to_owned();
+        }
         Some(Json::Null) if field(result, "type") == "create" => {
             change.original = Some(String::new());
             change.kind = "add".to_owned();
@@ -744,7 +759,7 @@ fn apply_result(change: &mut FileChange, result: &Json) {
                 diff.push('\n');
             }
         }
-        change.diff = diff.trim_end().to_owned();
+        change.diff = diff.trim_end_matches('\n').to_owned();
     }
 }
 
@@ -805,6 +820,11 @@ fn edit_change(name: &str, input: &Json) -> FileChange {
     };
     FileChange {
         original: None,
+        written: input
+            .get("content")
+            .and_then(Json::as_str)
+            .filter(|_| name == "Write")
+            .map(str::to_owned),
         path: path.to_owned(),
         kind: if name == "Write" { "add" } else { "update" }.to_owned(),
         diff: diff.trim_end().to_owned(),

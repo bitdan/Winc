@@ -4,7 +4,7 @@
 //! 宽度折行，折好的行按段缓存（段改了或宽度变了才重折）。
 
 use cpui_render::{Color, Font, Frame, Rect};
-use winc_agent::chat::{Approval, ApprovalKind, Remember};
+use winc_agent::chat::{Approval, ApprovalKind, Decision, Remember};
 use winc_i18n::t;
 
 use super::fields::{AREA_LINE, draw_area_field, wrap_area_field};
@@ -151,6 +151,9 @@ fn layout_entry(app: &App, frame: &mut Frame<'_>, entry: &Entry, width: f32) -> 
     match entry.kind {
         EntryKind::User => markdown::layout(&entry.text, width - 2.0 * BUBBLE, sizes, &mut measure),
         EntryKind::Agent => markdown::layout(&entry.text, width, sizes, &mut measure),
+        EntryKind::Proposal => {
+            markdown::layout(&entry.text, width - 2.0 * BUBBLE, sizes, &mut measure)
+        }
         EntryKind::Note => {
             markdown::plain(&entry.text, Style::Muted, width, sizes.small, &mut measure)
         }
@@ -179,7 +182,7 @@ const TOOL_H: f32 = 24.0;
 fn entry_height(entry: &Entry, rows: &[Row]) -> f32 {
     let body: f32 = rows.iter().map(|r| r.h).sum();
     match entry.kind {
-        EntryKind::User => body + 2.0 * (BUBBLE - 2.0),
+        EntryKind::User | EntryKind::Proposal => body + 2.0 * (BUBBLE - 2.0),
         EntryKind::Tool if rows.is_empty() => TOOL_H,
         EntryKind::Tool => TOOL_H + body + 6.0,
         _ => body,
@@ -256,10 +259,17 @@ pub(in crate::view) fn draw_agent_chat(app: &mut App, frame: &mut Frame<'_>) {
     let input = Rect::new(area.x + PAD, area.bottom() - PAD - box_h, box_w, box_h);
     field_box(app, frame, input, p.editor_bg, focused, false);
     let text_area = Rect::new(input.x + 8.0, input.y + 7.0, text_w, rows * AREA_LINE);
-    let placeholder = t!(
-        "agent-chat-placeholder",
-        agent = app.agent.chat.backend.name()
-    );
+    let placeholder = if app.agent.chat.backend == winc_agent::chat::Backend::Codex
+        && app.agent.chat.busy()
+        && app.agent.chat.questions.is_empty()
+    {
+        t!("agent-chat-queue-hint").to_owned()
+    } else {
+        t!(
+            "agent-chat-placeholder",
+            agent = app.agent.chat.backend.name()
+        )
+    };
     let caret = frame.within(input, |frame| {
         draw_area_field(
             app,
@@ -281,6 +291,7 @@ pub(in crate::view) fn draw_agent_chat(app: &mut App, frame: &mut Frame<'_>) {
 
     // 附件标签。
     bottom = draw_attachments(app, frame, (area, bottom), &mut hits);
+    bottom = draw_actions(app, frame, area, bottom, &mut hits);
 
     // 状态条：计划、子代理、改动；展开的一项画在它上方。
     let strip_top = status::draw_strip(app, frame, (area, bottom), &mut hits);
@@ -321,6 +332,84 @@ pub(in crate::view) fn draw_agent_chat(app: &mut App, frame: &mut Frame<'_>) {
     draw_menu(app, frame, area, &mut popup);
     popup.append(&mut hits);
     app.agent.chat.hits = popup;
+}
+
+/// 输入框上方的待发消息和当前可用操作。审批和提问优先。
+fn draw_actions(
+    app: &App,
+    frame: &mut Frame<'_>,
+    area: Rect,
+    mut bottom: f32,
+    hits: &mut Vec<(Rect, ChatHit)>,
+) -> f32 {
+    let chat = &app.agent.chat;
+    if chat.backend != winc_agent::chat::Backend::Codex
+        || !chat.questions.is_empty()
+        || !chat.approvals.is_empty()
+    {
+        return bottom;
+    }
+    let mut row = |title: &str, buttons: &[(&str, ChatHit, bool)]| {
+        if bottom < area.y + BAR + BUTTON_H {
+            return;
+        }
+        let font = Font::ui(app.fonts.ui_small);
+        let p = &*app.palette;
+        let y = bottom - BUTTON_H;
+        let width = area.w - PAD * 2.0;
+        let mut right = area.right() - PAD;
+        let max = (width - 4.0) / buttons.len() as f32;
+        for &(label, hit, primary) in buttons {
+            let w = (frame.measure(font, label) + 16.0).min(max);
+            let rect = Rect::new(right - w, y, w, BUTTON_H);
+            let label = ellipsize(frame, font, label, (w - 16.0).max(0.0));
+            let ink = if primary { p.text_on_accent } else { p.text };
+            frame.rounded(rect, 5.0, if primary { p.accent } else { p.hover });
+            ui_text_small(frame, app, rect.x + 8.0, rect, &label, ink, rect);
+            hits.push((rect, hit));
+            right = rect.x - 4.0;
+        }
+        let room = right - area.x - PAD;
+        if room > 12.0 && !title.is_empty() {
+            let label = ellipsize(frame, font, title, room);
+            let rect = Rect::new(area.x + PAD, y, room, BUTTON_H);
+            ui_text_small(frame, app, rect.x, rect, &label, p.text_muted, rect);
+        }
+        bottom = y - 5.0;
+    };
+    if chat.flow.failed {
+        row(
+            "",
+            &[
+                (t!("agent-chat-retry"), ChatHit::RetryOpen, true),
+                (t!("agent-chat-start-new"), ChatHit::FreshSession, false),
+            ],
+        );
+    } else if chat.can_use_proposal() {
+        row(
+            t!("agent-chat-proposal"),
+            &[
+                (t!("agent-chat-execute"), ChatHit::ExecutePlan, true),
+                (t!("agent-chat-revise"), ChatHit::RevisePlan, false),
+            ],
+        );
+    } else if chat.busy() && !chat.input.text().trim().is_empty() {
+        row(
+            "",
+            &[
+                (t!("agent-chat-queue"), ChatHit::Queue, true),
+                (t!("agent-chat-steer"), ChatHit::Steer, false),
+            ],
+        );
+    }
+    if let Some(text) = chat.flow.next_label() {
+        let mut buttons = vec![(t!("agent-chat-remove-next"), ChatHit::RemoveNext, false)];
+        if !chat.busy() && chat.flow.can_resume() {
+            buttons.push((t!("agent-chat-send-next"), ChatHit::SendNext, true));
+        }
+        row(&text, &buttons);
+    }
+    bottom
 }
 
 /// 顶栏：对话的标题（第一个问题），右边是「新对话」和「更多」。
@@ -644,18 +733,26 @@ fn draw_approval(
     let font = Font::ui(app.fonts.ui_small);
     let mut lines = Vec::new();
     let more = app.agent.chat.approvals.len();
-    let mut head = approval_text(what);
+    // 记录里可用短命令，审批时必须能看到完整命令，包括末尾的参数。
+    let mut head = match what {
+        ApprovalKind::Command { command, .. } => {
+            t!("agent-chat-ask-command", command = command.as_str())
+        }
+        _ => approval_text(what),
+    };
     if more > 1 {
         head.push_str(&format!("（1/{more}）"));
     }
     wrap(frame, font, &head, width, &mut lines);
     let reason = match what {
-        ApprovalKind::Command { reason, .. } | ApprovalKind::Files { reason, .. } => reason.clone(),
+        ApprovalKind::Permissions { reason, .. }
+        | ApprovalKind::Command { reason, .. }
+        | ApprovalKind::Files { reason, .. } => reason.as_deref(),
         ApprovalKind::Tool { .. } => None,
     };
     let mut detail = Vec::new();
     if let Some(reason) = reason {
-        wrap(frame, font, &reason, width, &mut detail);
+        wrap(frame, font, reason, width, &mut detail);
     }
     if let ApprovalKind::Files { changes, .. } = what {
         let diff: Vec<&str> = changes
@@ -667,8 +764,50 @@ fn draw_approval(
             detail.push(line.to_owned());
         }
     }
-    let text_h = (lines.len() + detail.len()) as f32 * SMALL_LINE;
-    let h = text_h + BUTTON_H + 22.0;
+    // 选项依服务端的顺序排列；窄面板里放不下时，按钮另起一行。
+    let mut buttons = Vec::new();
+    let left = area.x + PAD + 8.0;
+    let edge = area.right() - PAD - 8.0;
+    let mut right = edge;
+    let mut by = bottom - 8.0 - BUTTON_H;
+    for &decision in approval.decisions.iter().rev() {
+        let label = match decision {
+            Decision::Allow => t!("agent-chat-allow"),
+            Decision::AllowAndRemember => match approval.remember {
+                Remember::No => continue,
+                Remember::Session => t!("agent-chat-allow-session"),
+                Remember::Always => t!("agent-chat-allow-always"),
+            },
+            Decision::Deny => t!("agent-chat-deny"),
+            Decision::Cancel => t!("agent-chat-cancel-turn"),
+        };
+        let w = frame.measure(font, label) + 20.0;
+        if right - w < left && right < edge {
+            right = edge;
+            by -= BUTTON_H + 6.0;
+        }
+        if right - w >= left {
+            buttons.push((label, decision, Rect::new(right - w, by, w, BUTTON_H)));
+            right -= w + 6.0;
+        }
+    }
+    let mut text_h = (lines.len() + detail.len()) as f32 * SMALL_LINE;
+    let buttons_h = bottom - by + 14.0;
+    // 卡片顶部超出可见区域时，不能让用户只看见一部分权限就点允许。
+    if bottom - text_h - buttons_h < area.y + BAR {
+        buttons.retain(|(_, d, _)| matches!(d, Decision::Deny | Decision::Cancel));
+        lines.clear();
+        detail.clear();
+        wrap(
+            frame,
+            font,
+            t!("agent-chat-approval-unsupported"),
+            width,
+            &mut lines,
+        );
+        text_h = lines.len() as f32 * SMALL_LINE;
+    }
+    let h = text_h + buttons_h;
     let card = Rect::new(area.x + PAD, bottom - h, area.w - 2.0 * PAD, h);
     frame.rounded(card.inset(-1.0, -1.0), 7.0, p.warning);
     frame.rounded(card, 6.0, p.popup_bg);
@@ -683,21 +822,8 @@ fn draw_approval(
         frame.text(font, (x, baseline(y, SMALL_LINE)), line, ink, card);
         y += SMALL_LINE;
     }
-    let mut right = card.right() - 8.0;
-    let by = card.bottom() - 8.0 - BUTTON_H;
-    let remember = match approval.remember {
-        Remember::No => None,
-        Remember::Session => Some(t!("agent-chat-allow-session")),
-        Remember::Always => Some(t!("agent-chat-allow-always")),
-    };
-    let buttons = [
-        Some((t!("agent-chat-deny"), ChatHit::Deny, false)),
-        remember.map(|label| (label, ChatHit::AlwaysAllow, false)),
-        Some((t!("agent-chat-allow"), ChatHit::Allow, true)),
-    ];
-    for (label, hit, primary) in buttons.into_iter().flatten() {
-        let w = frame.measure(font, label) + 20.0;
-        let rect = Rect::new(right - w, by, w, BUTTON_H);
+    for (label, decision, rect) in buttons {
+        let primary = decision == Decision::Allow;
         if primary {
             frame.rounded(rect, 5.0, p.accent);
         } else {
@@ -705,8 +831,7 @@ fn draw_approval(
         }
         let ink = if primary { p.text_on_accent } else { p.text };
         ui_text_small(frame, app, rect.x + 10.0, rect, label, ink, card);
-        hits.push((rect, hit));
-        right = rect.x - 6.0;
+        hits.push((rect, ChatHit::Approve(decision)));
     }
     card.y
 }
@@ -913,7 +1038,7 @@ fn draw_transcript(
             continue;
         }
         let label = match entry.kind {
-            EntryKind::User => true,
+            EntryKind::User | EntryKind::Proposal => true,
             EntryKind::Agent => after_user,
             _ => false,
         };
@@ -954,10 +1079,10 @@ fn draw_transcript(
             }
             let x = area.x + PAD;
             if label {
-                let name = if entry.kind == EntryKind::User {
-                    t!("agent-chat-you")
-                } else {
-                    agent
+                let name = match entry.kind {
+                    EntryKind::User => t!("agent-chat-you"),
+                    EntryKind::Proposal => t!("agent-chat-proposal"),
+                    _ => agent,
                 };
                 let at = (x, baseline(y - SMALL_LINE, SMALL_LINE));
                 frame.text(small, at, name, p.text_dim, area);
@@ -975,8 +1100,20 @@ fn draw_transcript(
                     runs: &mut runs,
                 };
                 draw_rows(app, frame, rows, (x, y + TOOL_H + 2.0), width, area, pick);
-            } else if entry.kind == EntryKind::User {
-                frame.rounded(Rect::new(x - 4.0, y, width + 8.0, h), 8.0, p.accent_fill);
+            } else if matches!(entry.kind, EntryKind::User | EntryKind::Proposal) {
+                let fill = if entry.kind == EntryKind::Proposal {
+                    p.popup_bg
+                } else {
+                    p.accent_fill
+                };
+                frame.rounded(Rect::new(x - 4.0, y, width + 8.0, h), 8.0, fill);
+                if entry.kind == EntryKind::Proposal {
+                    frame.rounded(
+                        Rect::new(x - 4.0, y + 4.0, 2.0, (h - 8.0).max(0.0)),
+                        1.0,
+                        p.accent,
+                    );
+                }
                 let inner = (x - 4.0 + BUBBLE, y + BUBBLE - 2.0);
                 let pick = Pick {
                     entry: i,

@@ -12,6 +12,137 @@ fn ready(session: &mut Session) -> Handled {
 }
 
 #[test]
+fn switching_back_to_config_restores_the_actual_thread_policy() {
+    let mut s = opened();
+    s.handle(r#"{"id":2,"result":{"thread":{"id":"t1"},"model":"x","approvalPolicy":{"reject":{"rules":true}},"sandbox":{"type":"readOnly","networkAccess":false}}}"#);
+    s.configure(&Settings {
+        mode: Some("full-access".into()),
+        ..Settings::default()
+    });
+    assert!(s.ask(vec![])[0].contains("dangerFullAccess"));
+    s.handle(r#"{"id":4,"result":{"turn":{"id":"a"}}}"#);
+    s.handle(r#"{"method":"turn/completed","params":{"turn":{"id":"a","status":"completed"}}}"#);
+    s.configure(&Settings::default());
+    let request = Json::parse(&s.ask(vec![])[0]).unwrap();
+    let params = request.get("params").unwrap();
+    assert_eq!(
+        params.get("approvalPolicy"),
+        Json::parse(r#"{"reject":{"rules":true}}"#).as_ref()
+    );
+    assert_eq!(
+        params.get("sandboxPolicy"),
+        Json::parse(r#"{"type":"readOnly","networkAccess":false}"#).as_ref()
+    );
+}
+
+#[test]
+fn config_restores_named_permission_profiles_without_a_legacy_sandbox_override() {
+    let mut s = opened();
+    s.handle(r#"{"id":2,"result":{"thread":{"id":"t1"},"model":"x","approvalPolicy":"on-request","activePermissionProfile":{"id":"custom","extends":null},"sandbox":{"type":"workspaceWrite"}}}"#);
+    s.configure(&Settings {
+        mode: Some("full-access".into()),
+        ..Settings::default()
+    });
+    s.ask(vec![]);
+    s.handle(r#"{"id":4,"result":{"turn":{"id":"a"}}}"#);
+    s.handle(r#"{"method":"turn/completed","params":{"turn":{"id":"a","status":"completed"}}}"#);
+    s.configure(&Settings::default());
+    let request = Json::parse(&s.ask(vec![])[0]).unwrap();
+    let params = request.get("params").unwrap();
+    assert_eq!(
+        params.get("permissions").and_then(Json::as_str),
+        Some("custom")
+    );
+    assert!(params.get("sandboxPolicy").is_none());
+}
+
+#[test]
+fn interrupt_during_start_is_sent_as_soon_as_the_turn_id_arrives() {
+    let mut s = opened();
+    ready(&mut s);
+    s.ask(vec![Input::Text("one".into())]);
+    assert!(s.busy());
+    assert!(s.interrupt().is_empty());
+    let ack = s.handle(r#"{"id":4,"result":{"turn":{"id":"a"}}}"#);
+    assert!(
+        ack.send
+            .iter()
+            .any(|m| m.contains("turn/interrupt") && m.contains(r#""turnId":"a""#))
+    );
+    assert!(
+        s.handle(r#"{"method":"turn/started","params":{"turn":{"id":"a"}}}"#)
+            .send
+            .is_empty()
+    );
+    s.handle(r#"{"method":"turn/completed","params":{"threadId":"other","turn":{"id":"b","status":"completed"}}}"#);
+    assert!(s.busy());
+}
+
+#[test]
+fn missing_resume_is_a_connection_failure_and_not_a_turn_error() {
+    let mut s = Session::default();
+    s.opening(Path::new("F:/example"), Some("gone"));
+    let failed = s.handle(r#"{"id":2,"error":{"code":-32600,"message":"no rollout found"}}"#);
+    assert_eq!(
+        failed.events,
+        vec![Event::OpenFailed("no rollout found".into())]
+    );
+    assert!(!s.busy());
+}
+
+#[test]
+fn proposed_plan_stream_and_history_are_not_progress_steps() {
+    let mut s = opened();
+    let past = s.handle(r#"{"id":2,"result":{"thread":{"id":"t1","turns":[{"status":"completed","items":[{"id":"p","type":"plan","text":"history plan"}]}]},"model":"x"}}"#);
+    assert!(past.events.contains(&Event::History(vec![Past::Proposal {
+        text: "history plan".into(),
+        actionable: true
+    }])));
+    for (line, text, done) in [
+        (
+            r#"{"method":"item/plan/delta","params":{"threadId":"t1","turnId":"u","itemId":"p","delta":"draft"}}"#,
+            "draft",
+            false,
+        ),
+        (
+            r#"{"method":"item/completed","params":{"threadId":"t1","turnId":"u","item":{"type":"plan","id":"p","text":"final"}}}"#,
+            "final",
+            true,
+        ),
+    ] {
+        let events = s.handle(line).events;
+        assert_eq!(
+            events,
+            vec![Event::Proposal {
+                id: "p".into(),
+                text: text.into(),
+                done
+            }]
+        );
+    }
+}
+
+#[test]
+fn steering_targets_only_the_active_turn_and_rejection_preserves_attachments() {
+    let mut s = opened();
+    ready(&mut s);
+    let prompt = vec![Input::Text("补充".into()), Input::Image("a.png".into())];
+    assert!(s.steer(&prompt).is_none());
+    s.handle(r#"{"method":"turn/started","params":{"threadId":"t1","turn":{"id":"a"}}}"#);
+    let line = s.steer(&prompt).unwrap();
+    assert!(line.contains(r#""expectedTurnId":"a""#) && line.contains("localImage"));
+    let error = s.handle(r#"{"id":4,"error":{"message":"turn ended"}}"#);
+    assert_eq!(
+        error.events,
+        vec![Event::InputRejected {
+            input: prompt,
+            error: "turn ended".into()
+        }]
+    );
+    assert!(error.send.is_empty());
+}
+
+#[test]
 fn opening_initializes_then_starts_a_thread() {
     let mut session = Session::default();
     let sent = session.opening(Path::new("F:/w"), None);
@@ -73,17 +204,25 @@ fn a_turn_streams_text_commands_and_files() {
             Event::Text("Hel".into()),
             Event::Text("lo".into()),
             Event::MessageDone,
-            Event::Command("cargo test".into()),
-            Event::CommandDone {
-                command: "cargo test".into(),
-                exit: Some(0),
-                status: "completed".into(),
-                output: String::new()
+            Event::ToolActivity {
+                id: "c".into(),
+                action: crate::chat::ToolAction::Command("cargo test".into()),
+                outcome: None,
+            },
+            Event::ToolActivity {
+                id: "c".into(),
+                action: crate::chat::ToolAction::Command("cargo test".into()),
+                outcome: Some(crate::chat::ToolOutcome {
+                    exit: Some(0),
+                    status: "completed".into(),
+                    output: String::new(),
+                }),
             },
             Event::Files(vec![FileChange {
                 path: "a.rs".into(),
                 kind: "update".into(),
                 diff: "@@".into(),
+                written: None,
                 original: None
             }]),
         ]
@@ -106,10 +245,19 @@ fn a_turn_streams_text_commands_and_files() {
 }
 
 #[test]
+fn add_and_delete_carry_raw_contents_including_trailing_whitespace() {
+    let changes = file_changes(&Json::parse(r#"{"changes":[{"path":"a","kind":{"type":"add"},"diff":"+new\n \n"},{"path":"b","kind":{"type":"delete"},"diff":"---old\r\n "}]}"#).unwrap());
+    assert_eq!(changes[0].diff, "++new\n+ \n");
+    assert_eq!(changes[0].written.as_deref(), Some("+new\n \n"));
+    assert_eq!(changes[1].diff, "----old\r\n- ");
+    assert_eq!(changes[1].original.as_deref(), Some("---old\r\n "));
+}
+
+#[test]
 fn approvals_carry_the_request_and_the_pending_changes() {
     let mut session = opened();
     ready(&mut session);
-    session.handle(r#"{"method":"item/started","params":{"item":{"type":"fileChange","id":"f","status":"inProgress","changes":[{"path":"b.rs","kind":{"type":"add"},"diff":"+x"}]}}}"#);
+    session.handle(r#"{"method":"item/started","params":{"item":{"type":"fileChange","id":"f","status":"inProgress","changes":[{"path":"b.rs","kind":{"type":"add"},"diff":"x"}]}}}"#);
     let files = session.handle(
         r#"{"id":"r1","method":"item/fileChange/requestApproval","params":{"itemId":"f","reason":"outside"}}"#,
     );
@@ -125,6 +273,7 @@ fn approvals_carry_the_request_and_the_pending_changes() {
                 path: "b.rs".into(),
                 kind: "add".into(),
                 diff: "+x".into(),
+                written: Some("x".into()),
                 original: Some(String::new())
             }]
         }
@@ -170,7 +319,7 @@ fn unknown_server_requests_are_refused_and_errors_reported() {
     assert_eq!(fatal.events, vec![Event::Error("quota".into())]);
 
     let failed = session.handle(r#"{"id":2,"error":{"code":1,"message":"no auth"}}"#);
-    assert_eq!(failed.events, vec![Event::Error("no auth".into())]);
+    assert_eq!(failed.events, vec![Event::OpenFailed("no auth".into())]);
 }
 
 /// 真的启动本机的 `codex app-server`，等到会话建立（不提问，不耗额度）。需要装好并登录 Codex：
@@ -195,7 +344,7 @@ fn codex_starts_and_opens_a_thread() {
                 return;
             }
             Some(Event::Exited(error)) => panic!("exited: {error:?}"),
-            Some(Event::Error(error)) => panic!("error: {error}"),
+            Some(Event::Error(error) | Event::OpenFailed(error)) => panic!("error: {error}"),
             _ => std::thread::sleep(std::time::Duration::from_millis(50)),
         }
     }
