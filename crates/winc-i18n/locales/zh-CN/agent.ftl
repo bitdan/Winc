@@ -148,3 +148,7 @@ agent-chat-review = 审查更改
 agent-chat-review-detail = 在当前对话中审查未提交的更改
 agent-chat-review-started = 开始审查
 agent-chat-review-ended = 审查完成
+agent-chat-compact = 压缩上下文
+agent-chat-compact-detail = 总结较早的消息，释放上下文空间
+agent-chat-compacting = 正在压缩上下文…
+agent-chat-compacted = 上下文已压缩

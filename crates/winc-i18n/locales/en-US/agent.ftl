@@ -148,3 +148,7 @@ agent-chat-review = Review changes
 agent-chat-review-detail = Review uncommitted changes in this conversation
 agent-chat-review-started = Review started
 agent-chat-review-ended = Review finished
+agent-chat-compact = Compact context
+agent-chat-compact-detail = Summarize earlier messages to free up context
+agent-chat-compacting = Compacting context…
+agent-chat-compacted = Context compacted

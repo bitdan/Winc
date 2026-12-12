@@ -749,6 +749,14 @@ impl App {
             Event::ThinkingDone => chat.thought(),
             Event::Question(question) => self.agent_question(question),
             Event::Resolved(id) => chat.resolve_request(&id),
+            Event::Compaction(done) => chat.push(
+                EntryKind::Note,
+                if done {
+                    t!("agent-chat-compacted")
+                } else {
+                    t!("agent-chat-compacting")
+                },
+            ),
             Event::Review { done, text } => {
                 let label = if done {
                     t!("agent-chat-review-ended")

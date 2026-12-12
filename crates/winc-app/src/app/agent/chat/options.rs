@@ -341,6 +341,11 @@ impl App {
                         t!("agent-chat-review-detail").to_owned(),
                         false,
                     ));
+                    items.push(item(
+                        t!("agent-chat-compact").to_owned(),
+                        t!("agent-chat-compact-detail").to_owned(),
+                        false,
+                    ));
                 }
                 (items, String::new())
             }
@@ -436,11 +441,14 @@ impl App {
             MenuKind::More => {
                 if index == 0 {
                     self.export_agent_chat();
-                } else if index == 1
-                    && !chat.busy()
+                } else if !chat.busy()
                     && let Some(session) = &chat.chat
                 {
-                    session.review();
+                    match index {
+                        1 => session.review(),
+                        2 => session.compact_context(),
+                        _ => return,
+                    };
                 }
                 return;
             }

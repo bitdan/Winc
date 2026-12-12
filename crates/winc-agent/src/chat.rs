@@ -279,6 +279,8 @@ pub struct ToolOutcome {
 /// 对话的进展。
 #[derive(Debug, Clone, PartialEq)]
 pub enum Event {
+    /// Context compaction started (false) or finished (true).
+    Compaction(bool),
     /// Review mode boundary and server-provided target or findings.
     Review {
         /// True when the review has finished.
@@ -487,6 +489,9 @@ pub(crate) trait Protocol: Send {
     }
     /// 打断正在进行的一轮。
     fn interrupt(&mut self) -> Vec<String>;
+    fn compact_context(&mut self) -> Option<String> {
+        None
+    }
     fn review(&mut self) -> Option<String> {
         None
     }
@@ -663,6 +668,15 @@ impl Chat {
     pub fn ask(&self, input: Vec<Input>) {
         let send = self.shared.protocol().ask(input);
         self.shared.send(send);
+    }
+
+    /// Request context compaction on an idle Codex thread.
+    pub fn compact_context(&self) -> bool {
+        let Some(line) = self.shared.protocol().compact_context() else {
+            return false;
+        };
+        self.shared.send(vec![line]);
+        true
     }
 
     /// Start an inline review of uncommitted changes on an idle thread.

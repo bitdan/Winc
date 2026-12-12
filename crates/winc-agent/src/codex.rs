@@ -51,6 +51,7 @@ enum Pending {
     ThreadStart,
     TurnStart(Vec<Input>),
     Review,
+    Compact,
     Steer(Vec<Input>),
     Models,
     Sessions,
@@ -88,6 +89,7 @@ impl ConfigPolicy {
 /// Codex 的协议状态。
 #[derive(Debug, Default)]
 pub(crate) struct Session {
+    compacted_turn: Option<String>,
     hints: std::collections::HashSet<(&'static str, String)>,
     next_id: u64,
     pending: HashMap<u64, Pending>,
@@ -251,7 +253,10 @@ impl Session {
 
     /// 是否正在回答。
     pub(crate) fn busy(&self) -> bool {
-        self.turn.is_some() || self.starting() || !self.queued.is_empty()
+        self.pending.values().any(|p| matches!(p, Pending::Compact))
+            || self.turn.is_some()
+            || self.starting()
+            || !self.queued.is_empty()
     }
 
     fn starting(&self) -> bool {
@@ -405,7 +410,7 @@ impl Session {
                     .collect();
                 out.events.push(Event::Sessions(list));
             }
-            Pending::Initialize | Pending::Steer(_) | Pending::Other => {}
+            Pending::Initialize | Pending::Steer(_) | Pending::Compact | Pending::Other => {}
         }
     }
 
@@ -427,6 +432,7 @@ impl Session {
             | "deprecationNotice"
             | "model/rerouted"
             | "mcpServer/startupStatus/updated" => self.hint(method, params, out),
+            "thread/compacted" => self.compacted(params, out),
             "item/plan/delta" => {
                 if let (Some(id), Some(delta)) = (text("itemId"), text("delta")) {
                     out.events.push(Event::Proposal {
@@ -526,6 +532,16 @@ impl Session {
         }
     }
 
+    // Older servers may also send thread/compacted for the same item.
+    fn compacted(&mut self, params: &Json, out: &mut Handled) {
+        let turn = params.get("turnId").and_then(Json::as_str);
+        if turn.is_some() && turn == self.compacted_turn.as_deref() {
+            return;
+        }
+        self.compacted_turn = turn.map(str::to_owned);
+        out.events.push(Event::Compaction(true));
+    }
+
     fn item(&mut self, params: &Json, done: bool, out: &mut Handled) {
         let Some(item) = params.get("item") else {
             return;
@@ -533,6 +549,11 @@ impl Session {
         let field = |key: &str| item.get(key).and_then(Json::as_str).unwrap_or("");
         let id = field("id").to_owned();
         match (field("type"), done) {
+            ("contextCompaction", false) => {
+                self.compacted_turn = None;
+                out.events.push(Event::Compaction(false));
+            }
+            ("contextCompaction", true) => self.compacted(params, out),
             ("enteredReviewMode" | "exitedReviewMode", true) => {
                 out.events.push(Event::Review {
                     done: field("type") == "exitedReviewMode",
@@ -790,6 +811,14 @@ impl Protocol for Session {
 
     fn ask(&mut self, input: Vec<Input>) -> Vec<String> {
         Session::ask(self, input)
+    }
+
+    fn compact_context(&mut self) -> Option<String> {
+        if self.busy() {
+            return None;
+        }
+        let params = Json::object([("threadId", Json::String(self.thread.clone()?))]);
+        Some(self.request("thread/compact/start", params, Pending::Compact))
     }
 
     fn review(&mut self) -> Option<String> {

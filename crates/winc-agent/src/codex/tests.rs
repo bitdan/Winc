@@ -562,3 +562,33 @@ fn inline_review_tracks_a_turn_and_reports_findings() {
     );
     assert!(!s.busy());
 }
+
+#[test]
+fn manual_compaction_accepts_both_completion_formats() {
+    let mut s = opened();
+    ready(&mut s);
+    let req = Json::parse(&s.compact_context().unwrap()).unwrap();
+    assert_eq!(
+        req.get("method").and_then(Json::as_str),
+        Some("thread/compact/start")
+    );
+    assert_eq!(
+        req.get("params"),
+        Json::parse(r#"{"threadId":"t1"}"#).as_ref()
+    );
+    assert!(s.compact_context().is_none());
+    s.handle(r#"{"id":4,"result":{}}"#);
+    assert!(!s.busy());
+    assert_eq!(s.handle(r#"{"method":"item/started","params":{"turnId":"a","item":{"type":"contextCompaction","id":"c"}}}"#).events,[Event::Compaction(false)]);
+    assert_eq!(s.handle(r#"{"method":"item/completed","params":{"turnId":"a","item":{"type":"contextCompaction","id":"c"}}}"#).events,[Event::Compaction(true)]);
+    assert!(
+        s.handle(r#"{"method":"thread/compacted","params":{"turnId":"a"}}"#)
+            .events
+            .is_empty()
+    );
+    assert_eq!(
+        s.handle(r#"{"method":"thread/compacted","params":{"turnId":"b"}}"#)
+            .events,
+        [Event::Compaction(true)]
+    );
+}
