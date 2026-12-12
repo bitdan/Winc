@@ -500,3 +500,27 @@ fn async_questions_are_answered_by_steering_the_turn() {
     assert!(sent[0].contains(r#""method":"turn/start""#), "{}", sent[0]);
     assert!(session.answer(&Json::Null, None).is_empty());
 }
+
+#[test]
+fn hints_are_single_line_and_unique_across_turns() {
+    let mut s = opened();
+    ready(&mut s);
+    for (method, expected) in [
+        ("warning", Event::Hint("a b".into())),
+        ("configWarning", Event::Hint("configWarning".into())),
+        ("deprecationNotice", Event::Hint("deprecationNotice".into())),
+        ("model/rerouted", Event::ModelRerouted("actual".into())),
+        (
+            "mcpServer/startupStatus/updated",
+            Event::McpStartupFailed("srv: offline".into()),
+        ),
+    ] {
+        let line = format!(
+            r#"{{"method":"{method}","params":{{"message":"a\nb","summary":"{method}","toModel":"actual","name":"srv","status":"failed","error":"offline"}}}}"#
+        );
+        assert_eq!(s.handle(&line).events, [expected]);
+        s.handle(r#"{"method":"turn/started","params":{"turn":{"id":"next"}}}"#);
+        assert!(s.handle(&line).events.is_empty());
+    }
+    assert!(s.handle(r#"{"method":"mcpServer/startupStatus/updated","params":{"status":"ready","name":"ok"}}"#).events.is_empty());
+}

@@ -35,6 +35,7 @@ use winc_config::Json;
 
 mod activity;
 mod approvals;
+mod hints;
 
 #[cfg(test)]
 use crate::chat::ApprovalKind;
@@ -86,6 +87,7 @@ impl ConfigPolicy {
 /// Codex 的协议状态。
 #[derive(Debug, Default)]
 pub(crate) struct Session {
+    hints: std::collections::HashSet<(&'static str, String)>,
     next_id: u64,
     pending: HashMap<u64, Pending>,
     thread: Option<String>,
@@ -403,6 +405,11 @@ impl Session {
             return;
         }
         match method {
+            "warning"
+            | "configWarning"
+            | "deprecationNotice"
+            | "model/rerouted"
+            | "mcpServer/startupStatus/updated" => self.hint(method, params, out),
             "item/plan/delta" => {
                 if let (Some(id), Some(delta)) = (text("itemId"), text("delta")) {
                     out.events.push(Event::Proposal {

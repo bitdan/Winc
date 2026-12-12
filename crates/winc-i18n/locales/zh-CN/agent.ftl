@@ -142,3 +142,5 @@ agent-chat-open-failed = 无法建立会话，待发送内容已保留。可以�
 agent-chat-retry = 重试
 agent-chat-start-new = 新建会话
 agent-chat-send-failed = 消息未发送，已放回队列。{ $error }
+agent-chat-rerouted = 本轮实际使用的模型：{ $model }
+agent-chat-mcp-failed = MCP 启动失败：{ $server }

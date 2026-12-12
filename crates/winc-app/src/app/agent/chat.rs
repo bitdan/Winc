@@ -749,6 +749,14 @@ impl App {
             Event::ThinkingDone => chat.thought(),
             Event::Question(question) => self.agent_question(question),
             Event::Resolved(id) => chat.resolve_request(&id),
+            Event::Hint(text) => chat.push(EntryKind::Note, text),
+            Event::ModelRerouted(model) => {
+                chat.push(EntryKind::Note, t!("agent-chat-rerouted", model = model))
+            }
+            Event::McpStartupFailed(server) => chat.push(
+                EntryKind::Note,
+                t!("agent-chat-mcp-failed", server = server),
+            ),
             Event::SecretSkipped => chat.push(EntryKind::Note, t!("agent-chat-secret-skipped")),
             Event::ApprovalUnsupported => {
                 chat.push(EntryKind::Note, t!("agent-chat-approval-unsupported"));

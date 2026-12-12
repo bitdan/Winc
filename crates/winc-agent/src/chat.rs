@@ -279,6 +279,12 @@ pub struct ToolOutcome {
 /// 对话的进展。
 #[derive(Debug, Clone, PartialEq)]
 pub enum Event {
+    /// A one-line server notice.
+    Hint(String),
+    /// Actual model selected for this turn.
+    ModelRerouted(String),
+    /// MCP server name and startup error.
+    McpStartupFailed(String),
     /// 会话已建立，可以提问；`model` 是 Agent 选用的模型。
     Ready {
         /// 模型名。

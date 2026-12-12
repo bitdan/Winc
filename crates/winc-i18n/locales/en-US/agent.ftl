@@ -142,3 +142,5 @@ agent-chat-open-failed = Could not open the chat. Pending messages are saved her
 agent-chat-retry = Retry
 agent-chat-start-new = New chat
 agent-chat-send-failed = Message returned to the queue. { $error }
+agent-chat-rerouted = Model used this turn: { $model }
+agent-chat-mcp-failed = MCP startup failed: { $server }
