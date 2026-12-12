@@ -30,6 +30,15 @@ pub(super) fn tool(item: &Json, id: String, done: bool, out: &mut Handled) {
             server: text("server").to_owned(),
             tool: text("tool").to_owned(),
         },
+        "imageView" => ToolAction::ImageView(text("path").to_owned()),
+        "imageGeneration" => ToolAction::ImageGeneration(text("savedPath").to_owned()),
+        "hookPrompt" => ToolAction::HookPrompt,
+        "dynamicToolCall" => ToolAction::Dynamic(text("tool").to_owned()),
+        "sleep" => ToolAction::Sleep(
+            item.get("durationMs")
+                .and_then(Json::as_number)
+                .unwrap_or_default() as u64,
+        ),
         "webSearch" => {
             let action = item.get("action").unwrap_or(&Json::Null);
             let query = [text("query"), field(action, "query"), field(action, "url")]
@@ -54,6 +63,11 @@ pub(super) fn tool(item: &Json, id: String, done: bool, out: &mut Handled) {
     };
     let outcome = done.then(|| {
         let status = match text("status") {
+            _ if item.get("success") == Some(&Json::Bool(false))
+                || item.get("failure").is_some_and(|f| *f != Json::Null) =>
+            {
+                "failed"
+            }
             "" if item.get("error").is_some_and(|e| *e != Json::Null) => "failed",
             "" => "completed",
             status => status,
@@ -61,7 +75,7 @@ pub(super) fn tool(item: &Json, id: String, done: bool, out: &mut Handled) {
         let output = match &action {
             ToolAction::Command(_) => clip_output(text("aggregatedOutput")),
             ToolAction::Mcp { .. } => mcp_output(item),
-            ToolAction::WebSearch(_) => String::new(),
+            _ => String::new(),
         };
         ToolOutcome {
             exit: item

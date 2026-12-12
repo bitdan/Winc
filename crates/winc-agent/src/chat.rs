@@ -263,6 +263,16 @@ pub enum ToolAction {
     },
     /// 搜索词或打开的网址。
     WebSearch(String),
+    /// Viewed image path.
+    ImageView(String),
+    /// Generated image, with the saved path when available.
+    ImageGeneration(String),
+    /// Prompt added by a hook.
+    HookPrompt,
+    /// Dynamically registered tool name.
+    Dynamic(String),
+    /// Requested sleep duration in milliseconds.
+    Sleep(u64),
 }
 
 /// 工具完成时的结果。

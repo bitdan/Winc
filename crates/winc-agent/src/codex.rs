@@ -574,7 +574,11 @@ impl Session {
             }
             ("reasoning", false) => out.events.push(Event::Thinking(String::new())),
             ("reasoning", true) => out.events.push(Event::ThinkingDone),
-            ("commandExecution" | "mcpToolCall" | "webSearch", _) => {
+            (
+                "commandExecution" | "mcpToolCall" | "webSearch" | "imageView" | "imageGeneration"
+                | "hookPrompt" | "dynamicToolCall" | "sleep",
+                _,
+            ) => {
                 activity::tool(item, id, done, out);
             }
             ("collabAgentToolCall", _) => activity::collab(item, done, out),

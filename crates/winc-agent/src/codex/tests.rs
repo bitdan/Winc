@@ -592,3 +592,40 @@ fn manual_compaction_accepts_both_completion_formats() {
         [Event::Compaction(true)]
     );
 }
+
+#[test]
+fn additional_tools_track_ids_without_echoing_binary_or_prompt_data() {
+    use crate::chat::ToolAction;
+    let mut s = opened();
+    for (kind, expected) in [
+        ("imageView", ToolAction::ImageView("a.png".into())),
+        (
+            "imageGeneration",
+            ToolAction::ImageGeneration("b.png".into()),
+        ),
+        ("hookPrompt", ToolAction::HookPrompt),
+        ("dynamicToolCall", ToolAction::Dynamic("lookup".into())),
+        ("sleep", ToolAction::Sleep(250)),
+    ] {
+        for stage in ["started", "completed"] {
+            let line = format!(
+                r#"{{"method":"item/{stage}","params":{{"item":{{"type":"{kind}","id":"i","durationMs":250,"path":"a.png","savedPath":"b.png","tool":"lookup","result":"binary"}}}}}}"#
+            );
+            let out = s.handle(&line);
+            let [
+                Event::ToolActivity {
+                    id,
+                    action,
+                    outcome,
+                },
+            ] = out.events.as_slice()
+            else {
+                panic!("{kind}")
+            };
+            assert_eq!(id, "i");
+            assert_eq!(action, &expected);
+            assert_eq!(outcome.is_some(), stage == "completed");
+            assert!(outcome.as_ref().is_none_or(|o| o.output.is_empty()));
+        }
+    }
+}

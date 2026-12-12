@@ -17,6 +17,13 @@ fn title(action: &ToolAction) -> String {
     let text = match action {
         ToolAction::Command(command) => return format!("$ {}", short_command(command)),
         ToolAction::Mcp { server, tool } => format!("MCP · {server} / {tool}"),
+        ToolAction::ImageView(path) => format!("{} {path}", t!("agent-chat-image-view")),
+        ToolAction::ImageGeneration(path) => {
+            format!("{} {path}", t!("agent-chat-image-generation"))
+        }
+        ToolAction::HookPrompt => t!("agent-chat-hook-prompt").to_owned(),
+        ToolAction::Dynamic(tool) => format!("{} {tool}", t!("agent-chat-dynamic-tool")),
+        ToolAction::Sleep(ms) => t!("agent-chat-sleep", ms = ms),
         ToolAction::WebSearch(query) => format!("{} {query}", t!("agent-chat-web-search")),
     };
     text.trim_end().chars().take(COMMAND_LIMIT).collect()
@@ -51,7 +58,8 @@ impl ChatState {
             && let Some(tool) = entry.tool.as_mut()
         {
             // 搜索词有时在开始通知里还是空的，最终条目才有。
-            if matches!(&action, ToolAction::WebSearch(s) if !s.is_empty()) {
+            if matches!(&action, ToolAction::WebSearch(s) | ToolAction::ImageGeneration(s) if !s.is_empty())
+            {
                 entry.text.clone_from(&title);
                 tool.title = title;
             }
