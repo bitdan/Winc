@@ -157,3 +157,4 @@ agent-chat-image-generation = 生成图片
 agent-chat-hook-prompt = 钩子提示
 agent-chat-dynamic-tool = 动态工具
 agent-chat-sleep = 等待 { $ms } 毫秒
+agent-chat-elicitation-unsupported = 已拒绝不支持的 MCP 输入请求

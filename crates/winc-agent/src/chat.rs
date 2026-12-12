@@ -289,6 +289,8 @@ pub struct ToolOutcome {
 /// 对话的进展。
 #[derive(Debug, Clone, PartialEq)]
 pub enum Event {
+    /// Declined an MCP input request the visible question card cannot represent.
+    ElicitationUnsupported,
     /// Context compaction started (false) or finished (true).
     Compaction(bool),
     /// Review mode boundary and server-provided target or findings.

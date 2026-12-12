@@ -781,6 +781,9 @@ impl App {
                 EntryKind::Note,
                 t!("agent-chat-mcp-failed", server = server),
             ),
+            Event::ElicitationUnsupported => {
+                chat.push(EntryKind::Note, t!("agent-chat-elicitation-unsupported"))
+            }
             Event::SecretSkipped => chat.push(EntryKind::Note, t!("agent-chat-secret-skipped")),
             Event::ApprovalUnsupported => {
                 chat.push(EntryKind::Note, t!("agent-chat-approval-unsupported"));

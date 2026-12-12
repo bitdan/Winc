@@ -629,3 +629,52 @@ fn additional_tools_track_ids_without_echoing_binary_or_prompt_data() {
         }
     }
 }
+
+#[test]
+fn mcp_form_answers_preserve_keys_ids_and_choices() {
+    let mut s = opened();
+    let line = r#"{"id":"x","method":"mcpServer/elicitation/request","params":{"mode":"form","serverName":"docs","message":"Publish?","requestedSchema":{"type":"object","properties":{"name":{"type":"string"},"color":{"type":"string","enum":["red","blue"]}},"required":["name"]}}}"#;
+    let out = s.handle(line);
+    let [Event::Question(q)] = out.events.as_slice() else {
+        panic!()
+    };
+    assert!(out.send.is_empty());
+    assert_eq!(q.items[0].options[1].label, "blue");
+    assert!(q.items[1].other && q.items[1].header.contains("docs"));
+    let reply = s.answer(&q.id, Some(vec![vec!["blue".into()], vec!["Ada".into()]]));
+    assert_eq!(
+        Json::parse(&reply[0]),
+        Json::parse(
+            r#"{"id":"x","result":{"action":"accept","content":{"color":"blue","name":"Ada"},"_meta":null}}"#
+        )
+    );
+    assert!(s.answer(&q.id, None).is_empty());
+    s.handle(line);
+    assert!(s.answer(&q.id, None)[0].contains(r#""action":"cancel""#));
+    s.handle(line);
+    assert!(s.interrupt()[0].contains(r#""action":"cancel""#));
+    s.handle(line);
+    s.handle(r#"{"method":"serverRequest/resolved","params":{"requestId":"x"}}"#);
+    assert!(s.answer(&q.id, None).is_empty());
+}
+
+#[test]
+fn unsupported_elicitations_decline_the_entire_request() {
+    let mut s = opened();
+    for (mode, field) in [
+        ("url", r#"{"type":"string"}"#),
+        ("form", r#"{"type":"number"}"#),
+        ("form", r#"{"type":"string","format":"password"}"#),
+        ("form", r#"{"type":"string","enum":[]}"#),
+    ] {
+        let line = format!(
+            r#"{{"id":7,"method":"mcpServer/elicitation/request","params":{{"mode":"{mode}","message":"Choose","serverName":"m","requestedSchema":{{"type":"object","properties":{{"ok":{{"type":"string"}},"other":{field}}}}}}}}}"#
+        );
+        let out = s.handle(&line);
+        assert_eq!(out.events, [Event::ElicitationUnsupported]);
+        assert_eq!(
+            Json::parse(&out.send[0]),
+            Json::parse(r#"{"id":7,"result":{"action":"decline","content":null,"_meta":null}}"#)
+        );
+    }
+}

@@ -157,3 +157,4 @@ agent-chat-image-generation = Generate image
 agent-chat-hook-prompt = Hook prompt
 agent-chat-dynamic-tool = Dynamic tool
 agent-chat-sleep = Wait { $ms } ms
+agent-chat-elicitation-unsupported = Declined an unsupported MCP input request

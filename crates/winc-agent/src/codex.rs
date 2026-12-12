@@ -35,6 +35,7 @@ use winc_config::Json;
 
 mod activity;
 mod approvals;
+mod elicitation;
 mod hints;
 
 #[cfg(test)]
@@ -108,6 +109,7 @@ pub(crate) struct Session {
     changes: HashMap<String, Vec<FileChange>>,
     /// 等待答复的问题：请求编号（紧凑的 JSON）→ 各问题的编号。
     questions: HashMap<String, Vec<String>>,
+    elicitations: HashMap<String, Question>,
     /// 等待审批的请求及允许的答复，按原始 JSON 编号区分数字和字符串。
     approvals: HashMap<String, approvals::PendingApproval>,
     /// 最近一次回答里带的问题的标题（答复时写进用户的话）。
@@ -238,17 +240,18 @@ impl Session {
 
     /// 打断正在进行的一轮；没有时什么也不发。
     pub(crate) fn interrupt(&mut self) -> Vec<String> {
-        self.clear_turn_requests();
+        let mut send = self.clear_turn_requests();
         let (Some(thread), Some(turn)) = (self.thread.clone(), self.turn.clone()) else {
             self.interrupt_on_start = self.starting();
             self.queued.clear();
-            return Vec::new();
+            return send;
         };
         let params = Json::object([
             ("threadId", Json::String(thread)),
             ("turnId", Json::String(turn)),
         ]);
-        vec![self.request("turn/interrupt", params, Pending::Other)]
+        send.push(self.request("turn/interrupt", params, Pending::Other));
+        send
     }
 
     /// 是否正在回答。
@@ -482,7 +485,7 @@ impl Session {
                     .retain(|_, p| !matches!(p, Pending::TurnStart(_) | Pending::Review));
                 self.interrupt_on_start = false;
                 self.changes.clear();
-                self.clear_turn_requests();
+                out.send.extend(self.clear_turn_requests());
                 self.turn = None;
                 let turn = params.get("turn").unwrap_or(&Json::Null);
                 let status = turn.get("status").and_then(Json::as_str).unwrap_or("");
@@ -869,6 +872,9 @@ impl Protocol for Session {
                 Some(line) => vec![line],
                 None => self.ask(input),
             };
+        }
+        if let Some(form) = self.elicitations.remove(&id.compact()) {
+            return vec![elicitation::answer(&form, answers)];
         }
         let Some(keys) = self.questions.remove(&id.compact()) else {
             return Vec::new();

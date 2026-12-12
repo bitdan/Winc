@@ -16,9 +16,14 @@ pub(super) struct PendingApproval {
 }
 
 impl Session {
-    pub(super) fn clear_turn_requests(&mut self) {
+    pub(super) fn clear_turn_requests(&mut self) -> Vec<String> {
         self.approvals.clear();
         self.questions.clear();
+        // A discarded card must never leave the server waiting.
+        self.elicitations
+            .drain()
+            .map(|(_, form)| super::elicitation::answer(&form, None))
+            .collect()
     }
 
     pub(super) fn resolve_request(&mut self, params: &Json, out: &mut Handled) {
@@ -26,7 +31,10 @@ impl Session {
             return;
         };
         let key = id.compact();
-        if self.approvals.remove(&key).is_some() || self.questions.remove(&key).is_some() {
+        if self.approvals.remove(&key).is_some()
+            || self.questions.remove(&key).is_some()
+            || self.elicitations.remove(&key).is_some()
+        {
             out.events.push(Event::Resolved(id.clone()));
         }
     }
@@ -49,9 +57,14 @@ impl Session {
         if !matches!(id, Json::String(_) | Json::Number(_))
             || self.approvals.contains_key(&key)
             || self.questions.contains_key(&key)
+            || self.elicitations.contains_key(&key)
         {
             out.send
                 .push(error(-32600.0, "Invalid or duplicate request id".into()));
+            return;
+        }
+        if method == "mcpServer/elicitation/request" {
+            self.elicit(id, params, out);
             return;
         }
         if method == "item/tool/requestUserInput" {
