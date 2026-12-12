@@ -65,7 +65,7 @@ impl Backend {
     pub fn modes(self) -> &'static [&'static str] {
         match self {
             Backend::Claude => &["default", "plan", "acceptEdits", "bypassPermissions"],
-            Backend::Codex => &["read-only", "auto", "full-access"],
+            Backend::Codex => &["plan", "read-only", "auto", "full-access"],
         }
     }
 

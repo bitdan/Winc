@@ -21,7 +21,9 @@
 //!
 //! 设置：启动时请求 `model/list` 列出模型（各自支持的思考强度）；选了模型、思考强度、权限模式时
 //! 每次 `turn/start` 都带上（`model`、`effort`、`approvalPolicy`、`sandboxPolicy`），没选的项用
-//! Codex 自己的配置（`~/.codex/config.toml`）。
+//! Codex 自己的配置（`~/.codex/config.toml`）。「规划」模式还带上实验性的
+//! `collaborationMode: plan`（需要 `initialize` 时声明 `experimentalApi`），Codex 在这个模式下
+//! 才能用 `request_user_input` 向用户提问。
 //!
 //! 进程的启动和读写在 [`crate::chat`]，这里只管消息的含义。
 
@@ -63,6 +65,8 @@ pub(crate) struct Session {
     questions: HashMap<String, Vec<String>>,
     /// 最近一次回答里带的问题的标题（答复时写进用户的话）。
     asked_async: Vec<String>,
+    /// 会话用的模型（`thread/start` 的回复）：协作模式要带上模型名。
+    model: Option<String>,
 }
 
 impl Session {
@@ -85,7 +89,13 @@ impl Session {
             ("title", Json::String("Winc".into())),
             ("version", Json::String(env!("CARGO_PKG_VERSION").into())),
         ]);
-        let init = Json::object([("clientInfo", info), ("capabilities", Json::Null)]);
+        let init = Json::object([
+            ("clientInfo", info),
+            (
+                "capabilities",
+                Json::object([("experimentalApi", Json::Bool(true))]),
+            ),
+        ]);
         let initialize = self.request("initialize", init, Pending::Initialize);
         let cwd = ("cwd", Json::String(cwd.display().to_string()));
         let thread = match resume {
@@ -138,6 +148,27 @@ impl Session {
         if let Some((approval, sandbox)) = settings.mode.as_deref().and_then(policy) {
             params.push(("approvalPolicy", Json::String(approval.into())));
             params.push(("sandboxPolicy", sandbox));
+        }
+        // 协作模式：「规划」用 Codex 的 Plan 模式（能向用户提问），其余用默认模式，
+        // 这样从规划切回来也会生效。它优先于 `model`、`effort`，所以同样带上。
+        if let Some(model) = settings.model.clone().or_else(|| self.model.clone()) {
+            let plan = settings.mode.as_deref() == Some("plan");
+            let effort = settings.effort.clone().map_or(Json::Null, Json::String);
+            let mode = Json::object([
+                (
+                    "mode",
+                    Json::String(if plan { "plan" } else { "default" }.into()),
+                ),
+                (
+                    "settings",
+                    Json::object([
+                        ("model", Json::String(model)),
+                        ("reasoning_effort", effort),
+                        ("developer_instructions", Json::Null),
+                    ]),
+                ),
+            ]);
+            params.push(("collaborationMode", mode));
         }
         vec![self.request("turn/start", Json::object(params), Pending::TurnStart)]
     }
@@ -201,6 +232,7 @@ impl Session {
                 let thread = result.get("thread").and_then(|t| t.get("id"));
                 self.thread = thread.and_then(Json::as_str).map(str::to_owned);
                 let model = result.get("model").and_then(Json::as_str).unwrap_or("");
+                self.model = Some(model.to_owned()).filter(|m| !m.is_empty());
                 out.events.push(Event::Ready {
                     model: model.to_owned(),
                 });
@@ -587,7 +619,7 @@ fn policy(mode: &str) -> Option<(&'static str, Json)> {
         Json::object(fields)
     };
     match mode {
-        "read-only" => Some((
+        "read-only" | "plan" => Some((
             "on-request",
             sandbox("readOnly", vec![("networkAccess", Json::Bool(false))]),
         )),

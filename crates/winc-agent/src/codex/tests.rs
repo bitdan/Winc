@@ -230,6 +230,28 @@ fn models_are_listed_and_settings_go_with_each_turn() {
     assert!(turn.contains(r#""effort":"high""#));
     assert!(turn.contains(r#""approvalPolicy":"never""#));
     assert!(turn.contains(r#""type":"dangerFullAccess""#));
+    assert!(
+        turn.contains(r#""collaborationMode":{"mode":"default""#),
+        "{turn}"
+    );
+}
+
+#[test]
+fn plan_mode_turns_on_codex_plan_collaboration() {
+    let mut session = opened();
+    ready(&mut session);
+    let settings = crate::chat::Settings {
+        mode: Some("plan".into()),
+        ..Default::default()
+    };
+    Protocol::configure(&mut session, &settings);
+    let turn = &session.ask(vec![Input::Text("hi".into())])[0];
+    // 没选模型时用会话的模型（ready 里是 gpt-x）。
+    assert!(
+        turn.contains(r#""collaborationMode":{"mode":"plan","settings":{"developer_instructions":null,"model":"gpt-x","reasoning_effort":null}}"#),
+        "{turn}"
+    );
+    assert!(turn.contains(r#""type":"readOnly""#));
 }
 
 #[test]
