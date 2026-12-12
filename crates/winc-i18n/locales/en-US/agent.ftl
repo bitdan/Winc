@@ -144,3 +144,7 @@ agent-chat-start-new = New chat
 agent-chat-send-failed = Message returned to the queue. { $error }
 agent-chat-rerouted = Model used this turn: { $model }
 agent-chat-mcp-failed = MCP startup failed: { $server }
+agent-chat-review = Review changes
+agent-chat-review-detail = Review uncommitted changes in this conversation
+agent-chat-review-started = Review started
+agent-chat-review-ended = Review finished

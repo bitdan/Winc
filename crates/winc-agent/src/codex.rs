@@ -50,6 +50,7 @@ enum Pending {
     Initialize,
     ThreadStart,
     TurnStart(Vec<Input>),
+    Review,
     Steer(Vec<Input>),
     Models,
     Sessions,
@@ -256,7 +257,7 @@ impl Session {
     fn starting(&self) -> bool {
         self.pending
             .values()
-            .any(|p| matches!(p, Pending::TurnStart(_)))
+            .any(|p| matches!(p, Pending::TurnStart(_) | Pending::Review))
     }
 
     fn started(&mut self, turn: &str, out: &mut Handled) {
@@ -292,6 +293,10 @@ impl Session {
             let text = error.get("message").and_then(Json::as_str).unwrap_or("?");
             let event = match kind {
                 Pending::Initialize | Pending::ThreadStart => Event::OpenFailed(text.to_owned()),
+                Pending::Review => {
+                    self.interrupt_on_start = false;
+                    Event::Error(text.to_owned())
+                }
                 Pending::TurnStart(input) | Pending::Steer(input) => {
                     self.interrupt_on_start = false;
                     Event::InputRejected {
@@ -348,6 +353,18 @@ impl Session {
                 }
                 for input in std::mem::take(&mut self.queued) {
                     out.send.extend(self.ask(input));
+                }
+            }
+            Pending::Review => {
+                if let Some(id) = result
+                    .get("turn")
+                    .and_then(|t| t.get("id"))
+                    .and_then(Json::as_str)
+                {
+                    self.started(id, out);
+                } else if self.turn.is_none() {
+                    self.interrupt_on_start = false;
+                    out.events.push(Event::Error("Missing turn.id".into()));
                 }
             }
             Pending::TurnStart(input) => {
@@ -456,7 +473,7 @@ impl Session {
                 }
                 // 有的版本先通知后答复，迟到的 turn/start 答复不能复活已结束的轮次。
                 self.pending
-                    .retain(|_, p| !matches!(p, Pending::TurnStart(_)));
+                    .retain(|_, p| !matches!(p, Pending::TurnStart(_) | Pending::Review));
                 self.interrupt_on_start = false;
                 self.changes.clear();
                 self.clear_turn_requests();
@@ -516,6 +533,12 @@ impl Session {
         let field = |key: &str| item.get(key).and_then(Json::as_str).unwrap_or("");
         let id = field("id").to_owned();
         match (field("type"), done) {
+            ("enteredReviewMode" | "exitedReviewMode", true) => {
+                out.events.push(Event::Review {
+                    done: field("type") == "exitedReviewMode",
+                    text: field("review").to_owned(),
+                });
+            }
             ("plan", true) => out.events.push(Event::Proposal {
                 id,
                 text: field("text").to_owned(),
@@ -767,6 +790,21 @@ impl Protocol for Session {
 
     fn ask(&mut self, input: Vec<Input>) -> Vec<String> {
         Session::ask(self, input)
+    }
+
+    fn review(&mut self) -> Option<String> {
+        if self.busy() {
+            return None;
+        }
+        let params = Json::object([
+            ("threadId", Json::String(self.thread.clone()?)),
+            (
+                "target",
+                Json::object([("type", Json::String("uncommittedChanges".into()))]),
+            ),
+            ("delivery", Json::String("inline".into())),
+        ]);
+        Some(self.request("review/start", params, Pending::Review))
     }
 
     fn steer(&mut self, input: &[Input]) -> Option<String> {

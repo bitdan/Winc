@@ -749,6 +749,22 @@ impl App {
             Event::ThinkingDone => chat.thought(),
             Event::Question(question) => self.agent_question(question),
             Event::Resolved(id) => chat.resolve_request(&id),
+            Event::Review { done, text } => {
+                let label = if done {
+                    t!("agent-chat-review-ended")
+                } else {
+                    t!("agent-chat-review-started")
+                };
+                chat.push(EntryKind::Note, label.to_owned());
+                if !text.is_empty() {
+                    if done {
+                        chat.append_answer(&text);
+                        chat.push(EntryKind::Note, String::new());
+                    } else {
+                        chat.push(EntryKind::Note, text);
+                    }
+                }
+            }
             Event::Hint(text) => chat.push(EntryKind::Note, text),
             Event::ModelRerouted(model) => {
                 chat.push(EntryKind::Note, t!("agent-chat-rerouted", model = model))

@@ -279,6 +279,13 @@ pub struct ToolOutcome {
 /// 对话的进展。
 #[derive(Debug, Clone, PartialEq)]
 pub enum Event {
+    /// Review mode boundary and server-provided target or findings.
+    Review {
+        /// True when the review has finished.
+        done: bool,
+        /// Target or findings.
+        text: String,
+    },
     /// A one-line server notice.
     Hint(String),
     /// Actual model selected for this turn.
@@ -480,6 +487,9 @@ pub(crate) trait Protocol: Send {
     }
     /// 打断正在进行的一轮。
     fn interrupt(&mut self) -> Vec<String>;
+    fn review(&mut self) -> Option<String> {
+        None
+    }
     /// 答复审批 `id`。
     fn approve(&mut self, id: &Json, decision: Decision) -> Vec<String>;
     /// 答复问题 `id`：每个问题选的答案（或自己写的）；`None` 是不回答。
@@ -653,6 +663,15 @@ impl Chat {
     pub fn ask(&self, input: Vec<Input>) {
         let send = self.shared.protocol().ask(input);
         self.shared.send(send);
+    }
+
+    /// Start an inline review of uncommitted changes on an idle thread.
+    pub fn review(&self) -> bool {
+        let Some(line) = self.shared.protocol().review() else {
+            return false;
+        };
+        self.shared.send(vec![line]);
+        true
     }
 
     /// 追加到当前轮。返回 false 表示轮次已结束或还未开始，应保留草稿。

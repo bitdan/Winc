@@ -330,11 +330,18 @@ impl App {
                 (items, t!("agent-chat-no-efforts").to_owned())
             }
             MenuKind::More => {
-                let items = vec![item(
+                let mut items = vec![item(
                     t!("agent-chat-export").to_owned(),
                     t!("agent-chat-export-detail").to_owned(),
                     false,
                 )];
+                if chat.backend == Backend::Codex && chat.session.is_some() && !chat.busy() {
+                    items.push(item(
+                        t!("agent-chat-review").to_owned(),
+                        t!("agent-chat-review-detail").to_owned(),
+                        false,
+                    ));
+                }
                 (items, String::new())
             }
             MenuKind::History => {
@@ -429,6 +436,11 @@ impl App {
             MenuKind::More => {
                 if index == 0 {
                     self.export_agent_chat();
+                } else if index == 1
+                    && !chat.busy()
+                    && let Some(session) = &chat.chat
+                {
+                    session.review();
                 }
                 return;
             }

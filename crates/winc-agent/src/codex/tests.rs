@@ -524,3 +524,41 @@ fn hints_are_single_line_and_unique_across_turns() {
     }
     assert!(s.handle(r#"{"method":"mcpServer/startupStatus/updated","params":{"status":"ready","name":"ok"}}"#).events.is_empty());
 }
+
+#[test]
+fn inline_review_tracks_a_turn_and_reports_findings() {
+    let mut s = opened();
+    assert!(s.review().is_none());
+    ready(&mut s);
+    let request = Json::parse(&s.review().unwrap()).unwrap();
+    assert_eq!(
+        request.get("method").and_then(Json::as_str),
+        Some("review/start")
+    );
+    assert_eq!(
+        request.get("params"),
+        Json::parse(
+            r#"{"threadId":"t1","delivery":"inline","target":{"type":"uncommittedChanges"}}"#
+        )
+        .as_ref()
+    );
+    assert!(s.busy() && s.review().is_none());
+    s.handle(r#"{"id":4,"result":{"turn":{"id":"review"}}}"#);
+    assert_eq!(s.turn.as_deref(), Some("review"));
+    for (kind, done) in [("enteredReviewMode", false), ("exitedReviewMode", true)] {
+        let line = format!(
+            r#"{{"method":"item/completed","params":{{"item":{{"type":"{kind}","review":"details"}}}}}}"#
+        );
+        assert_eq!(
+            s.handle(&line).events,
+            [Event::Review {
+                done,
+                text: "details".into()
+            }]
+        );
+    }
+    s.handle(
+        r#"{"method":"turn/completed","params":{"turn":{"id":"review","status":"completed"}}}"#,
+    );
+    assert!(!s.busy());
+}

@@ -144,3 +144,7 @@ agent-chat-start-new = 新建会话
 agent-chat-send-failed = 消息未发送，已放回队列。{ $error }
 agent-chat-rerouted = 本轮实际使用的模型：{ $model }
 agent-chat-mcp-failed = MCP 启动失败：{ $server }
+agent-chat-review = 审查更改
+agent-chat-review-detail = 在当前对话中审查未提交的更改
+agent-chat-review-started = 开始审查
+agent-chat-review-ended = 审查完成
